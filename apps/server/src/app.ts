@@ -10,7 +10,7 @@ import { RESIDENTS } from './residents';
 import { loadKeys, type ServerKeys } from './keys';
 
 type Session = {
-  id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'verified' | 'rejected';
+  id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
   result?: C.VerificationResult; receipt?: string; offer?: string; createdAt: number; meta?: Record<string, string>;
 };
 type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; token?: string; nonce?: string; used?: boolean };
@@ -70,7 +70,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   };
   const issuerJwk = async (iss: string, kid?: string) => {
     const i = registry.issuers.find((x) => x.id === iss);
-    const k = i?.jwks.find((j) => !kid || j.kid === kid || true);
+    let k: C.JWK | undefined;
+    for (const j of i?.jwks ?? []) if (!kid || j.kid === kid || (await C.thumbprint(j)) === kid) { k = j; break; }
     if (!k) throw new C.ProtocolError('registry.issuer_unknown', `Issuer ${iss} is not in the trust registry`);
     return k;
   };
@@ -142,6 +143,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     if (s.status !== 'pending') throw new C.ProtocolError('session.used', 'This request was already answered');
     if (s.request.exp * 1000 < now().getTime()) throw new C.ProtocolError('session.expired');
     const reg = ovses.find((o) => o.id === s.ovse)!;
+    s.status = 'processing'; // claimed synchronously: a concurrent response for the same nonce is refused above
     const result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, env());
     if (result.ok && result.actor.kind === 'delegate') {
       // Atomic consume on every link: rejects replays and exhausted mandates (double-spend prevention).
@@ -157,8 +159,9 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
       }
     }
     s.result = result;
-    s.status = result.ok ? 'verified' : 'rejected';
-    if (!result.ok) return s;
+    // A failed attempt (possibly an attacker posting junk to a public request_uri) must not burn the session.
+    s.status = result.ok ? 'verified' : 'pending';
+    if (!result.ok) return { ...s, status: 'rejected' as const };
 
     const principalRef = await C.sha256b64u(`${result.principalKeyThumbprint}|${reg.id}`);
     const { jwt: receipt } = await C.createReceipt({
@@ -187,6 +190,22 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     }
     return s;
   }
+
+  const seenAuth = new Map<string, number>();
+  /** DID-auth with replay protection: each token (jti) is accepted once within its 5-minute life. */
+  async function didAuth(token: string, aud: string) {
+    const did = await C.verifyDidAuth(token, aud, now());
+    const { jti, exp } = C.peekJwt<{ jti?: string; exp?: number }>(token, 'didauth').payload;
+    if (!jti) throw new C.ProtocolError('didauth.no_jti');
+    const t = now().getTime();
+    for (const [k, e] of seenAuth) if (e * 1000 < t) seenAuth.delete(k);
+    if (seenAuth.has(jti)) throw new C.ProtocolError('didauth.replayed', 'This sign-in token was already used');
+    seenAuth.set(jti, exp ?? 0);
+    return did;
+  }
+  /** Public views never carry raw Aadhaar data: photos dropped, text masked, age-band booleans kept. */
+  const redact = (r?: C.VerificationResult) => r && ({ ...r, credentials: r.credentials.map((cr) => ({ ...cr, disclosed: Object.fromEntries(Object.entries(cr.disclosed).map(([k, v]) =>
+    [k, typeof v === 'boolean' ? v : k === 'ResidentImage' ? '[photo received]' : String(v).replace(/(\p{L})[\p{L}\p{M}]*/gu, '$1•••').replace(/\d(?=\d{2})/g, '•')])) })) });
 
   // ---------------------------------------------------------------- HTTP
   const app = new Hono();
@@ -255,10 +274,10 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   });
   app.get('/api/ovse/requests/:rid', (c) => {
     const s = sessions.get(c.req.param('rid'));
-    return s ? c.json({ id: s.id, ovse: s.ovse, status: s.status, result: s.result, receipt: s.receipt, request: s.request, meta: s.meta }) : c.json({ error: 'session.unknown' }, 404);
+    return s ? c.json({ id: s.id, ovse: s.ovse, status: s.status, result: redact(s.result), receipt: s.receipt, request: s.request, meta: s.meta }) : c.json({ error: 'session.unknown' }, 404);
   });
   app.get('/api/ovse/:id/sessions', (c) => c.json([...sessions.values()].filter((s) => s.ovse === c.req.param('id')).sort((a, b) => b.createdAt - a.createdAt).slice(0, 30)
-    .map((s) => ({ id: s.id, status: s.status, result: s.result, receipt: s.receipt, purpose: s.request.purpose, meta: s.meta, createdAt: s.createdAt }))));
+    .map((s) => ({ id: s.id, status: s.status, result: redact(s.result), receipt: s.receipt, purpose: s.request.purpose, meta: s.meta, createdAt: s.createdAt }))));
 
   // A fraudulent "KYC update" request — self-signed, unregistered, threatening, over-asking.
   app.post('/api/scam/request', async (c) => {
@@ -287,6 +306,10 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
       if (chainOf(payload.parent).some((m) => m.revoked)) throw new C.ProtocolError('status.parent_revoked');
     } else {
       await C.verifyMandateChain([jwt], C.jwkFromDid(payload.iss), now());
+    }
+    // The delegator labels the delegate's kind; a registered agent key can't be passed off as a human.
+    if (registry.agents.some((a) => a.did === payload.sub) && payload.delegate.kind !== 'ai_agent') {
+      throw new C.ProtocolError('status.agent_mislabelled', 'This delegate is a registered AI agent');
     }
     mandates.set(payload.jti, { jwt, payload, revoked: false, uses: 0, consumed: new Set() });
     const index = await log('mandate.registered', payload.jti);
@@ -327,7 +350,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     return d && d.exp > Date.now() ? c.json({ ciphertext: d.ciphertext }) : c.json({ error: 'drop.unknown' }, 404);
   });
   app.get('/api/inbox', async (c) => {
-    const did = await C.verifyDidAuth(c.req.query('auth') ?? '', 'pratinidhi:inbox', now());
+    const did = await didAuth(c.req.query('auth') ?? '', 'pratinidhi:inbox');
     return c.json(inbox.get(did) ?? []);
   });
 
@@ -346,6 +369,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     if (last.sub !== agentDid) throw new C.ProtocolError('agent.not_for_me', 'This permission letter names a different agent');
     const root = C.decodeMandate(bundle.chain[0]!);
     await C.verifyMandateChain(bundle.chain, C.jwkFromDid(root.iss), now());
+    // `from` is unsigned JSON: bind it to the signed chain so only the real grantor can instruct the agent.
+    bundle.from = { ...bundle.from, did: last.iss };
     agentState.bundles.push(bundle);
     drops.delete(dropId);
     return c.json({ accepted: last.jti, label: last.label });
@@ -353,7 +378,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   app.post('/api/agent/tasks', async (c) => {
     const { instruction, auth } = await body(c, z.object({ instruction: z.string().min(3).max(500), auth: z.string().max(4000) }));
     // Only a person who handed the agent a permission letter may instruct it, and only to use their letters.
-    const principal = await C.verifyDidAuth(auth, 'pratinidhi:agent', now());
+    const principal = await didAuth(auth, 'pratinidhi:agent');
     if (!agentState.bundles.some((b) => b.from.did === principal)) throw new C.ProtocolError('agent.not_authorised', 'You have not given Sahayak any permission letter');
     const task = await runAgentTask(instruction, baseOf(c.req.url), principal);
     agentState.tasks.push(task);

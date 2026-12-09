@@ -58,6 +58,16 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     pmjay = await issue(r.json.offer, C.SIM_ISSUERS.NHA);
   });
 
+  it('junk posted to a public request_uri does not burn the session', async () => {
+    const s = (await call('/api/ovse/ovse:nha-enrolment/requests', { body: { purpose: 'issuance.pmjay_enrolment', claimSets: [['ResidentName', 'AgeAbove75']] } })).json;
+    const junk = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: { aadhaar: ['garbage~'] } } });
+    expect(junk.json.status).toBe('rejected');
+    const { a, request } = await present(s, [{ vct: C.VCT.AADHAAR, sdJwt: aadhaar }]);
+    const vp = await C.buildVpToken({ request, key: kamla.privateKey, now: new Date(), selections: a.plan.map((p) => ({ queryId: p.queryId, sdJwt: aadhaar, claims: p.claims })) });
+    const [r1, r2] = await Promise.all([call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } }), call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } })]);
+    expect([r1.json.status, r2.json.error].sort()).toEqual(['session.used', 'verified']);
+  });
+
   it('Kavach blocks the fake "KYC update" request', async () => {
     const s = (await call('/api/scam/request', { body: {} })).json;
     const { a } = await present(s, [{ vct: C.VCT.AADHAAR, sdJwt: aadhaar }]);
@@ -83,6 +93,13 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     expect((await call('/api/status/mandates', { body: { jwt: child.jwt } })).status).toBe(200);
 
     const bundle = await C.buildBundle({ chain: [root.jwt, child.jwt], scope: child.payload.scope, credentials: [{ vct: C.VCT.AADHAAR, sdJwt: aadhaar }, { vct: C.VCT.PMJAY, sdJwt: pmjay }], principalName: 'Kamla Devi', from: { name: 'Ravi Kumar', did: C.didFromJwk(ravi.publicJwk) } });
+    // A thief re-uploading the chain with their own DID as `from` gains nothing: the server rebinds `from` to the signer.
+    const thief = await C.generateSigningKey();
+    const spoof = await C.sealDrop(JSON.stringify({ ...bundle, from: { name: 'Thief', did: C.didFromJwk(thief.publicJwk) } }));
+    const sid = (await call('/api/relay/drops', { body: { ciphertext: spoof.ciphertext } })).json.id;
+    expect((await call('/api/agent/accept', { body: { dropId: sid, key: spoof.key } })).status).toBe(200);
+    const thiefAuth = await C.createDidAuth({ key: thief.privateKey, jwk: thief.publicJwk, aud: 'pratinidhi:agent', now: new Date() });
+    expect((await call('/api/agent/tasks', { body: { instruction: 'Book an eye check-up', auth: thiefAuth } })).status).toBe(400);
     const drop = await C.sealDrop(JSON.stringify(bundle));
     const { id } = (await call('/api/relay/drops', { body: { ciphertext: drop.ciphertext } })).json;
     expect((await call('/api/agent/accept', { body: { dropId: id, key: drop.key } })).status).toBe(200);
@@ -90,9 +107,13 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     const agentAuth = async (k: typeof ravi) => C.createDidAuth({ key: k.privateKey, jwk: k.publicJwk, aud: 'pratinidhi:agent', now: new Date() });
     // Strangers (even the principal, who gave the agent nothing directly) cannot instruct the agent
     expect((await call('/api/agent/tasks', { body: { instruction: 'Book an eye check-up', auth: await agentAuth(kamla) } })).status).toBe(400);
-    const t1 = (await call('/api/agent/tasks', { body: { instruction: 'Book an eye check-up for Amma at a hospital near Jhunjhunu', auth: await agentAuth(ravi) } })).json;
+    const a1 = await agentAuth(ravi);
+    const t1 = (await call('/api/agent/tasks', { body: { instruction: 'Book an eye check-up for Amma at a hospital near Jhunjhunu', auth: a1 } })).json;
+    // the same signed instruction token cannot be replayed
+    expect((await call('/api/agent/tasks', { body: { instruction: 'Book again', auth: a1 } })).json.error).toBe('didauth.replayed');
     expect(t1.ok, JSON.stringify(t1.trace)).toBe(true);
     const sess = (await call(`/api/ovse/requests/${t1.session}`)).json;
+    expect(sess.result.credentials[0].disclosed.ResidentName).not.toBe('Kamla Devi'); // public view is masked
     expect(sess.result.actor.kind).toBe('delegate');
     expect(Object.keys(sess.result.credentials[0].disclosed).sort()).toEqual(['AgeAbove75', 'ResidentName']);
     const receipt = C.peekReceipt(sess.receipt);
