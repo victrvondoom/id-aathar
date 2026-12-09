@@ -1,0 +1,13 @@
+{
+  "name": "@pratinidhi/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isomorphic protocol core: SD-JWT VC, OID4VCI/OID4VP subset, delegation mandates, Kavach policy engine, consent receipts, hash-chained ledger, Merkle log.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "jose": "6.3.1"
+  }
+}

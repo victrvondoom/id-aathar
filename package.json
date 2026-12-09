@@ -1,0 +1,28 @@
+{
+  "name": "pratinidhi",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Pratinidhi: verifiable, scoped, revocable delegation for Aadhaar Verifiable Credentials — for people and AI agents acting on a citizen's behalf.",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "npm run dev -w @pratinidhi/server & npm run dev -w @pratinidhi/web",
+    "build": "npm run build -w @pratinidhi/web",
+    "start": "npm run start -w @pratinidhi/server",
+    "typecheck": "tsc -p packages/core && tsc -p apps/server && tsc -p apps/web",
+    "test": "vitest run",
+    "test:e2e": "node e2e/run-e2e.mjs",
+    "seed:photos": "node scripts/render-photos.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+!data/.gitkeep
+*.log
+.env
+.env.*
+!.env.example
+e2e/artifacts/
+coverage/
+.DS_Store
+.vite/

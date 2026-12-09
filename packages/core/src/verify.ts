@@ -1,0 +1,192 @@
+/**
+ * OVSE-side verification of a vp_token, direct or delegated. Produces a list of named checks so
+ * every green tick in the verifier console is backed by a real check.
+ */
+import type { JWK } from 'jose';
+import { canonicalJson, sha256b64u } from './encoding';
+import { isProtocolError, ProtocolError } from './errors';
+import { thumbprint } from './keys';
+import { verifyMandateChain, type MandateDelegate, type MandatePayload } from './mandate';
+import type { RequestObject, VpToken } from './oid4vp';
+import { peekJwt } from './jwt';
+import { splitSdJwt, verifyKeyBinding, verifySdJwt } from './sdjwt';
+
+export interface VerifierProfile {
+  id: string;
+  categories: string[];
+  state?: string;
+}
+
+export interface VerifyEnv {
+  now: Date;
+  /** Trust registry: issuer key for (iss, kid), only if the issuer is accredited for `vct`. */
+  resolveIssuerJwk: (iss: string, kid: string | undefined) => Promise<JWK>;
+  issuerAccreditedFor: (iss: string, vct: string) => Promise<boolean>;
+  /** Credential status (e.g. Aadhaar suspended). Return true when active. */
+  credentialActive?: (statusRef: unknown) => Promise<boolean>;
+  /** Mandate registry. */
+  mandateState: (jti: string) => Promise<{ registered: boolean; revoked: boolean; revokedBy?: string; uses: number; maxUses: number }>;
+  /** Know-your-agent registry. */
+  agentRegistration: (did: string) => Promise<{ registered: boolean; name?: string; provider?: string }>;
+}
+
+export interface Check {
+  id: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface VerifiedCredential {
+  queryId: string;
+  vct: string;
+  issuer: string;
+  disclosed: Record<string, unknown>;
+}
+
+export interface ChainLinkView {
+  jti: string;
+  from: string;
+  to: string;
+  delegate: MandateDelegate;
+  label: string;
+  exp: number;
+  maxUses: number;
+}
+
+export interface VerificationResult {
+  ok: boolean;
+  checks: Check[];
+  credentials: VerifiedCredential[];
+  actor: { kind: 'self' } | { kind: 'delegate'; chain: ChainLinkView[]; final: MandateDelegate; agent?: { name?: string; provider?: string } };
+  principalKeyThumbprint?: string;
+  presentationDigest: string;
+  error?: { code: string; message: string };
+}
+
+const requiredClaimsSatisfied = (q: RequestObject['dcql_query']['credentials'][number], disclosed: string[]) => {
+  const byId = new Map(q.claims.map((c) => [c.id, c.path[0]]));
+  const sets = q.claim_sets ?? [q.claims.map((c) => c.id)];
+  return sets.some((ids) => ids.every((id) => disclosed.includes(byId.get(id) ?? id)));
+};
+
+export async function verifyPresentation(
+  vpToken: VpToken,
+  request: Pick<RequestObject, 'client_id' | 'nonce' | 'dcql_query' | 'purpose'>,
+  verifier: VerifierProfile,
+  env: VerifyEnv,
+): Promise<VerificationResult> {
+  const checks: Check[] = [];
+  const credentials: VerifiedCredential[] = [];
+  const presentationDigest = await sha256b64u(canonicalJson(vpToken));
+  let actor: VerificationResult['actor'] = { kind: 'self' };
+  let principalKeyThumbprint: string | undefined;
+  const pass = (id: string, detail?: string) => checks.push({ id, ok: true, detail });
+
+  try {
+    if (!vpToken || typeof vpToken !== 'object') throw new ProtocolError('vp.malformed');
+    let holderJwk: JWK | null = null;
+    let chainSignature: string | null = null;
+
+    for (const q of request.dcql_query.credentials) {
+      const entry = vpToken[q.id];
+      if (!Array.isArray(entry) || entry.length !== 1 || typeof entry[0] !== 'string') {
+        throw new ProtocolError('vp.missing_credential', `No presentation for ${q.id}`);
+      }
+      const token = entry[0];
+      const v = await verifySdJwt(token, { resolveIssuerJwk: env.resolveIssuerJwk, now: env.now });
+      pass('issuer_signature', `${q.id}: signed by ${v.payload.iss}`);
+
+      const vct = String(v.payload.vct ?? '');
+      if (!q.meta.vct_values.includes(vct)) throw new ProtocolError('vp.vct_mismatch', `${q.id}: unexpected credential type`);
+      if (!(await env.issuerAccreditedFor(v.payload.iss, vct))) throw new ProtocolError('vp.issuer_not_accredited', `${v.payload.iss} may not issue ${vct}`);
+      pass('issuer_accredited', `${q.id}: issuer accredited in trust registry`);
+
+      if (env.credentialActive && v.payload.status && !(await env.credentialActive(v.payload.status))) {
+        throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
+      }
+      if (env.credentialActive) pass('credential_status', `${q.id}: active`);
+
+      if (!requiredClaimsSatisfied(q, v.disclosedNames)) throw new ProtocolError('vp.claims_missing', `${q.id}: requested claims not disclosed`);
+      const requested = new Set(q.claims.map((c) => c.path[0]));
+      const extra = v.disclosedNames.filter((n) => !requested.has(n));
+      if (extra.length) throw new ProtocolError('vp.claims_unrequested', `${q.id}: disclosed unrequested claims ${extra.join(', ')}`);
+      pass('claims_match_request', `${q.id}: ${v.disclosedNames.join(', ')}`);
+
+      const cnf = v.payload.cnf?.jwk;
+      if (!cnf) throw new ProtocolError('vp.not_holder_bound', `${q.id}: credential has no holder key`);
+      if (holderJwk && (await thumbprint(holderJwk)) !== (await thumbprint(cnf))) {
+        throw new ProtocolError('vp.composite_holder_mismatch', 'Credentials belong to different holders');
+      }
+      holderJwk = cnf;
+
+      if (!v.kbJwt) throw new ProtocolError('kb.missing', `${q.id}: no key binding`);
+      const kbPeek = peekJwt<{ pratinidhi?: { chain?: string[] } } & Record<string, unknown>>(v.kbJwt, 'kb').payload;
+      const chain = kbPeek.pratinidhi?.chain;
+
+      if (!chain) {
+        if (chainSignature !== null && chainSignature !== '') throw new ProtocolError('vp.composite_actor_mismatch');
+        chainSignature = '';
+        await verifyKeyBinding(v, cnf, { aud: request.client_id, nonce: request.nonce, now: env.now });
+        pass('holder_binding', `${q.id}: presented by the credential holder`);
+      } else {
+        const sig = chain.join('.');
+        if (chainSignature !== null && chainSignature !== sig) throw new ProtocolError('vp.composite_actor_mismatch', 'Credentials presented under different mandates');
+        chainSignature = sig;
+        const vc = await verifyMandateChain(chain, cnf, env.now);
+        pass('mandate_chain', `${vc.links.length} link(s), rooted in the holder's key`);
+        await verifyKeyBinding(v, vc.finalDelegateJwk, { aud: request.client_id, nonce: request.nonce, now: env.now });
+        pass('delegate_binding', `${q.id}: presented by ${vc.finalDelegate.name}`);
+
+        const allowed = vc.scope.claims[vct] ?? [];
+        const outside = v.disclosedNames.filter((n) => !allowed.includes(n));
+        if (outside.length) throw new ProtocolError('scope.claims', `Mandate does not allow: ${outside.join(', ')}`);
+        if (!vc.scope.purposes.includes(request.purpose.code)) throw new ProtocolError('scope.purpose', `Mandate does not cover purpose ${request.purpose.code}`);
+        if (!vc.scope.verifier_categories.some((c) => verifier.categories.includes(c))) throw new ProtocolError('scope.verifier_category', 'Mandate does not cover this kind of verifier');
+        if (vc.scope.verifiers && !vc.scope.verifiers.includes(verifier.id)) throw new ProtocolError('scope.verifier', 'Mandate names other verifiers');
+        if (vc.scope.states && (!verifier.state || !vc.scope.states.includes(verifier.state))) throw new ProtocolError('scope.state', 'Mandate does not cover this state');
+        pass('mandate_scope', `${q.id}: claims, purpose, verifier and state within mandate`);
+
+        if (actor.kind === 'self') {
+          for (const link of vc.links) {
+            const st = await env.mandateState(link.jti);
+            if (!st.registered) throw new ProtocolError('status.unregistered', `Mandate ${link.jti} is not registered`);
+            if (st.revoked) throw new ProtocolError('status.revoked', `Mandate "${link.label}" was revoked`, { jti: link.jti });
+            if (st.uses >= st.maxUses) throw new ProtocolError('status.exhausted', `Mandate "${link.label}" has no uses left`, { jti: link.jti });
+          }
+          pass('mandate_status', 'No link revoked; uses remaining on every link');
+          let agent: { name?: string; provider?: string } | undefined;
+          if (vc.finalDelegate.kind === 'ai_agent') {
+            const reg = await env.agentRegistration(vc.links[vc.links.length - 1]!.sub);
+            if (!reg.registered) throw new ProtocolError('agent.unregistered', 'AI agent is not in the trust registry');
+            agent = { name: reg.name, provider: reg.provider };
+            pass('agent_registered', `${reg.name ?? 'agent'} (${reg.provider ?? 'unknown provider'}) is a registered agent`);
+          }
+          actor = { kind: 'delegate', chain: vc.links.map(linkView), final: vc.finalDelegate, agent };
+        }
+      }
+      credentials.push({ queryId: q.id, vct, issuer: v.payload.iss, disclosed: v.claims });
+    }
+    const unexpected = Object.keys(vpToken).filter((k) => !request.dcql_query.credentials.some((q) => q.id === k));
+    if (unexpected.length) throw new ProtocolError('vp.unexpected_entries');
+    if (holderJwk) principalKeyThumbprint = await thumbprint(holderJwk);
+    if (credentials.length > 1) pass('composite_binding', 'All credentials bound to the same holder key');
+    return { ok: true, checks, credentials, actor, principalKeyThumbprint, presentationDigest };
+  } catch (e) {
+    const code = isProtocolError(e) ? (e as ProtocolError).code : 'verify.error';
+    const message = e instanceof Error ? e.message : String(e);
+    checks.push({ id: code, ok: false, detail: message });
+    return { ok: false, checks, credentials: [], actor, principalKeyThumbprint, presentationDigest, error: { code, message } };
+  }
+}
+
+function linkView(m: MandatePayload): ChainLinkView {
+  return { jti: m.jti, from: m.iss, to: m.sub, delegate: m.delegate, label: m.label, exp: m.exp, maxUses: m.caveats.max_uses };
+}
+
+/** Cheap pre-check used by relays/logs: is this vp_token delegated? */
+export function isDelegated(vp: VpToken): boolean {
+  const first = Object.values(vp)[0]?.[0];
+  if (!first) return false;
+  const kb = splitSdJwt(first).kbJwt;
+  return !!kb && !!peekJwt<{ pratinidhi?: unknown } & Record<string, unknown>>(kb, 'kb').payload.pratinidhi;
+}
