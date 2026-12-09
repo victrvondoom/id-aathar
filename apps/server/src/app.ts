@@ -9,6 +9,7 @@ import { z } from 'zod';
 import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
 import { loadKeys, type ServerKeys } from './keys';
+import { claimsFromSecureQr, loadSecureQrTrust } from './secureqr';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -16,7 +17,7 @@ type Session = {
   id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
   result?: C.VerificationResult; receipt?: string; offer?: string; createdAt: number; meta?: Record<string, string>;
 };
-type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string };
+type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string; evidence?: Record<string, unknown> };
 type Recovery = { id: string; residentId: string; holder: string; newDid: string; newTp: string; approvals: string[]; status: 'pending' | 'approved'; offer?: string; createdAt: number; deactivated?: number };
 type MandateRec = { jwt: string; payload: C.MandatePayload; revoked: boolean; revokedBy?: string; uses: number; consumed: Set<string>; registeredAt: number; activation?: { by: string; basis: string; at: string } };
 type Ask = { id: string; kind: 'cosign' | 'presence'; rid: string; mandate?: string; to: string[]; from: string; answers: Record<string, string>; createdAt: number };
@@ -34,6 +35,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
   const now = opts.now ?? (() => new Date());
   const keys: ServerKeys = await loadKeys(opts.dataDir);
+  const secureQr = await loadSecureQrTrust(opts.dataDir, demo);
+  const qrFails = new Map<string, number>();
   const sessions = new Map<string, Session>();
   const offers = new Map<string, Offer>();
   const tokens = new Map<string, Offer>();
@@ -291,7 +294,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   };
   app.use('/api/*', bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ error: 'body.too_large' }, 413) }));
   app.use('/api/*', limit('all', 1200));
-  for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
+  for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/demo/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
   /** Simulator-only authority actions (civil registry, medical board, reader certs) are off when PRATINIDHI_DEMO=0. */
   const demoOnly = () => { if (!demo) throw new C.ProtocolError('demo.disabled', 'Simulated authority endpoint disabled (PRATINIDHI_DEMO=0)'); };
   const baseOf = (url: string) => new URL(url).origin;
@@ -314,6 +317,44 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const code = C.randomId(12);
     offers.set(code, { code, issuer: 'uidai', claims: r.claims(now()), residentId: r.id });
     return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
+  });
+  // Secure QR bridge: a resident scans the UIDAI-signed QR on their own e-Aadhaar / PVC card. The wallet verifies it
+  // on-device first; the issuer re-verifies against pinned anchors and checks the registered mobile, so a photocopy
+  // of someone else's card is not enough. Five wrong mobile numbers lock that QR.
+  app.get('/api/issuers/uidai/secure-qr/anchors', (c) => c.json({ anchors: secureQr.anchors }));
+  app.post('/api/issuers/uidai/secure-qr/offer', async (c) => {
+    const { qr, mobile } = await body(c, z.object({ qr: z.string().max(8000), mobile: z.string().max(20) }));
+    const d = await C.verifySecureQr(qr, secureQr.anchors);
+    const ref = d.fields.referenceid ?? '';
+    if ((qrFails.get(ref) ?? 0) >= 5) throw new C.ProtocolError('secureqr.locked', 'Too many wrong mobile numbers for this QR');
+    if (!(await C.secureQrMatchesMobile(d, mobile))) {
+      qrFails.set(ref, (qrFails.get(ref) ?? 0) + 1);
+      throw new C.ProtocolError('secureqr.mobile_mismatch', 'Mobile number does not match the one registered with this Aadhaar');
+    }
+    qrFails.delete(ref);
+    const code = C.randomId(12);
+    const hash = C.toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', C.utf8(ref)))).slice(0, 16);
+    offers.set(code, {
+      code, issuer: 'uidai', claims: claimsFromSecureQr(d, now()), residentId: `sqr:${hash}`,
+      evidence: { type: 'aadhaar_secure_qr', signer: d.signer.name, simulated: d.signer.simulated, qr_generated_at: d.generatedAt, holder_check: 'registered_mobile' },
+    });
+    return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
+  });
+  /** Simulator only: a demo resident's Secure QR, signed by the labelled demo signer. */
+  app.get('/api/demo/secure-qr/:residentId', async (c) => {
+    demoOnly();
+    const r = RESIDENTS.find((x) => x.id === c.req.param('residentId'));
+    if (!r || !secureQr.demoKey) throw new C.ProtocolError('issuer.resident_unknown', 'Unknown demo resident');
+    const ts = now().toISOString().replace(/\D/g, '').slice(0, 17);
+    const [y, m, d] = r.dob.split('-');
+    const photo = Uint8Array.from(atob(r.photo.split(',')[1]!), (ch) => ch.charCodeAt(0));
+    const qr = await C.encodeSecureQr({
+      privateKey: secureQr.demoKey, mobile: r.mobile, photo,
+      fields: { referenceid: r.demoUid.slice(-4) + ts, name: r.ResidentName, dob: `${d}-${m}-${y}`, gender: r.gender, careof: '', district: r.address.District,
+        landmark: '', house: r.address.House, location: r.address.Street, pincode: r.address.Pincode, postoffice: r.address.Vtc, state: r.address.State,
+        street: r.address.Street, subdistrict: r.address.District, vtc: r.address.Vtc },
+    });
+    return c.json({ qr, mobile: r.mobile, signer: 'Demo Secure QR signer (simulated UIDAI)' });
   });
   app.post('/api/issuers/token', async (c) => {
     const { code } = await body(c, z.object({ code: z.string().max(64) }));
@@ -349,7 +390,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       issued.set(idx, { active: true, residentId: o.residentId, holderTp: await C.thumbprint(holderJwk) });
       const { token: credential } = await C.issueSdJwt({
         key: k.privateKey, kid: k.kid,
-        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } } },
+        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } }, ...(o.evidence ? { evidence: [o.evidence] } : {}) },
         sdClaims: o.claims, now: now(), ttlSeconds: 365 * 86400,
       });
       credentials.push({ credential });

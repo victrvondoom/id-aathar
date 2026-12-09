@@ -90,9 +90,9 @@ test('stolen phone, no signal: guardian recovery, status list, offline QR shop, 
   // 4. Attack console: ten real attacks, ten blocks, ten honest twins passing.
   const lab = await context.newPage();
   await lab.goto('/attacks');
-  await lab.getByRole('button', { name: /Run all 10 attacks/ }).click();
-  await expect(lab.getByTestId('attack-score')).toHaveText('10 / 10 blocked', { timeout: 20_000 });
-  await expect(lab.getByText('honest twin passed')).toHaveCount(10);
+  await lab.getByRole('button', { name: /Run all 11 attacks/ }).click();
+  await expect(lab.getByTestId('attack-score')).toHaveText('11 / 11 blocked', { timeout: 20_000 });
+  await expect(lab.getByText('honest twin passed')).toHaveCount(11);
   await lab.screenshot({ path: shot('18-attack-console'), fullPage: true });
   await shopCtx.close(); await newCtx.close();
 });

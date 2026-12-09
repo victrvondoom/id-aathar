@@ -12,7 +12,7 @@ const K = { bundle: 'shop:bundle', cert: 'shop:cert', nonces: 'shop:nonces', log
 const jget = <T,>(k: string, d: T): T => JSON.parse(localStorage.getItem(k) ?? 'null') ?? d;
 
 /** Camera QR scanner (jsQR). Falls back to the paste box when there is no camera. */
-function Scan({ onText }: { onText: (s: string) => void }) {
+export function Scan({ onText }: { onText: (s: string) => void }) {
   const { t } = useLang();
   const v = useRef<HTMLVideoElement>(null);
   const [on, setOn] = useState(false);

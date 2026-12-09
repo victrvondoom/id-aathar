@@ -6,15 +6,15 @@ const avatar = (initials: string, hue: number) =>
 
 interface Resident {
   id: string; demoUid: string; ResidentName: string; LocalResidentName: string; dob: string; gender: 'M' | 'F';
-  address: { House: string; Street: string; Vtc: string; District: string; State: string; Pincode: string }; stateCode: string; photo: string;
+  address: { House: string; Street: string; Vtc: string; District: string; State: string; Pincode: string }; stateCode: string; photo: string; mobile: string;
 }
 const base: Resident[] = [
   { id: 'kamla', demoUid: 'xxxx-xxxx-4821', ResidentName: 'Kamla Devi', LocalResidentName: 'कमला देवी', dob: '1950-03-14', gender: 'F',
-    address: { House: '14', Street: 'Gandhi Chowk', Vtc: 'Jhunjhunu', District: 'Jhunjhunu', State: 'Rajasthan', Pincode: '333001' }, stateCode: 'RJ', photo: avatar('KD', 280) },
+    address: { House: '14', Street: 'Gandhi Chowk', Vtc: 'Jhunjhunu', District: 'Jhunjhunu', State: 'Rajasthan', Pincode: '333001' }, stateCode: 'RJ', photo: avatar('KD', 280), mobile: '9000004821' },
   { id: 'ravi', demoUid: 'xxxx-xxxx-1937', ResidentName: 'Ravi Kumar', LocalResidentName: 'रवि कुमार', dob: '1984-07-22', gender: 'M',
-    address: { House: '402', Street: '5th Cross, HSR Layout', Vtc: 'Bengaluru', District: 'Bengaluru Urban', State: 'Karnataka', Pincode: '560102' }, stateCode: 'KA', photo: avatar('RK', 170) },
+    address: { House: '402', Street: '5th Cross, HSR Layout', Vtc: 'Bengaluru', District: 'Bengaluru Urban', State: 'Karnataka', Pincode: '560102' }, stateCode: 'KA', photo: avatar('RK', 170), mobile: '9000001937' },
   { id: 'meena', demoUid: 'xxxx-xxxx-6402', ResidentName: 'Meena Sharma', LocalResidentName: 'मीना शर्मा', dob: '1979-11-02', gender: 'F',
-    address: { House: 'B-7', Street: 'Kothrud', Vtc: 'Pune', District: 'Pune', State: 'Maharashtra', Pincode: '411038' }, stateCode: 'MH', photo: avatar('MS', 30) },
+    address: { House: 'B-7', Street: 'Kothrud', Vtc: 'Pune', District: 'Pune', State: 'Maharashtra', Pincode: '411038' }, stateCode: 'MH', photo: avatar('MS', 30), mobile: '9000006402' },
 ];
 
 export const RESIDENTS = base.map((r) => ({

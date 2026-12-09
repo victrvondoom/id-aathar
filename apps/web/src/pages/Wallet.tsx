@@ -6,6 +6,8 @@ import { speak, useLang } from '../lib/i18n';
 import { contact, loadWallet, resetWallet, type Wallet as W } from '../lib/store';
 import * as ops from '../lib/ops';
 import QRCode from 'qrcode';
+import jsQR from 'jsqr';
+import { Scan } from './Shop';
 
 const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
   kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
@@ -82,6 +84,7 @@ export function WalletPage() {
               <button className="btn-primary w-full" disabled={!!busy} onClick={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), () => ops.getAadhaar(w, p.resident))}>
                 {t('Verify face & download', 'चेहरा सत्यापित करें और डाउनलोड करें')}
               </button>
+              <SecureQrImport w={w} resident={p.resident} run={run} busy={!!busy} />
               <button className="btn-ghost mt-2 w-full" disabled={!!busy} onClick={() => run(t('Asking your guardians…', 'अभिभावकों से पूछ रहे हैं…'), () => ops.startRecovery(w, p.resident))}>
                 {t('Lost your old phone? Recover with family', 'पुराना फ़ोन खो गया? परिवार की मदद से वापस पाएँ')}
               </button>
@@ -121,6 +124,7 @@ function AadhaarCard({ sdJwt }: { sdJwt: string }) {
   const c = useClaims(sdJwt);
   const { t } = useLang();
   if (!c) return null;
+  const ev = (C.peekJwt<{ evidence?: Array<Record<string, unknown>> }>(C.splitSdJwt(sdJwt).jwt, 'vc').payload.evidence ?? [])[0];
   return (
     <article className="card overflow-hidden p-0" aria-label="Aadhaar Verifiable Credential">
       <div className="flex items-center justify-between bg-gradient-to-r from-[#f4a259] via-white to-[#5aa469] px-5 py-2 text-sm font-semibold">
@@ -130,12 +134,13 @@ function AadhaarCard({ sdJwt }: { sdJwt: string }) {
         <img src={String(c.ResidentImage)} alt="" className="h-28 w-24 rounded-lg border border-line" />
         <div className="min-w-0">
           <p className="text-xl font-bold">{String(c.ResidentName)}</p>
-          <p className="hi text-lg">{String(c.LocalResidentName)}</p>
+          {c.LocalResidentName ? <p className="hi text-lg">{String(c.LocalResidentName)}</p> : null}
           <p className="mt-1">{t('DOB', 'जन्मतिथि')}: {String(c.Dob)} · {String(c.Gender)}</p>
           <p>{String(c.District)}, {String(c.State)}</p>
           <p className="font-mono text-sm">{String(c.MaskedUID)}</p>
         </div>
       </div>
+      {ev && <p className="border-t border-line px-5 py-2 text-sm" data-testid="vc-source">▦ {t('Created from your Aadhaar Secure QR', 'आपके आधार सिक्योर QR से बना')} · {String(ev.signer)}</p>}
       <p className="border-t border-line px-5 py-2 text-sm text-teal">✓ {t(`${Object.keys(c).length} fields, each shareable separately`, `${Object.keys(c).length} जानकारियाँ, हर एक अलग से साझा की जा सकती है`)}</p>
     </article>
   );
@@ -567,5 +572,70 @@ function OfflineSheet({ w, o, onClose }: { w: W; o: ops.OfflineLoaded; onClose: 
         )}
       </div>
     </div>
+  );
+}
+
+/** Aadhaar Secure QR → VC: decode and verify UIDAI's signature on this phone, then exchange it (with the registered mobile) for a VC. */
+function SecureQrImport({ w, resident, run, busy }: { w: W; resident: string; run: (l: string, f: () => Promise<unknown>) => Promise<void>; busy: boolean }) {
+  const { t } = useLang();
+  const [open, setOpen] = useState(false);
+  const [qr, setQr] = useState('');
+  const [img, setImg] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [hint, setHint] = useState('');
+  const [d, setD] = useState<C.SecureQrVerified | null>(null);
+  const [err, setErr] = useState('');
+  const check = async (text: string) => {
+    setQr(text); setD(null); setErr('');
+    try { setD(await ops.previewSecureQr(text)); } catch (e) { setErr(`${(e as C.ProtocolError).code ?? 'error'}: ${(e as Error).message}`); }
+  };
+  const fromImage = async (f: File) => {
+    const bmp = await createImageBitmap(f);
+    const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+    const ctx = c.getContext('2d')!; ctx.drawImage(bmp, 0, 0);
+    const r = jsQR(ctx.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+    if (r?.data) await check(r.data); else setErr(t('No QR found in that image', 'इस चित्र में QR नहीं मिला'));
+  };
+  if (!open) return <button className="btn-ghost mt-2 w-full" disabled={busy} onClick={() => setOpen(true)}>▦ {t('Import from your Aadhaar Secure QR', 'अपने आधार सिक्योर QR से जोड़ें')}</button>;
+  const f = d?.fields ?? {};
+  const showPhoto = d?.photo && d.photo.mime !== 'image/jp2' && d.photo.mime !== 'application/octet-stream';
+  return (
+    <section className="mt-3 rounded-xl border border-[#e4e0ef] p-3" data-testid="secure-qr">
+      <h3 className="font-bold">{t('Aadhaar Secure QR', 'आधार सिक्योर QR')}</h3>
+      <p className="text-sm text-[#4b4760]">{t('The signed QR on your e-Aadhaar, PVC card or Aadhaar letter. It is decoded and its UIDAI signature checked on this phone.', 'आपके ई-आधार, PVC कार्ड या आधार पत्र पर हस्ताक्षरित QR। इसे इसी फ़ोन पर पढ़ा और UIDAI हस्ताक्षर जाँचा जाता है।')}</p>
+      <div className="my-2 flex flex-wrap gap-2">
+        <Scan onText={check} />
+        <label className="btn-ghost cursor-pointer">🖼 {t('From photo / PDF screenshot', 'फ़ोटो / स्क्रीनशॉट से')}<input type="file" accept="image/*" className="hidden" onChange={(e) => e.target.files?.[0] && fromImage(e.target.files[0])} /></label>
+        <button type="button" className="btn-ghost" onClick={async () => {
+          const s = await ops.demoSecureQr(resident);
+          setImg(await QRCode.toDataURL(s.qr, { errorCorrectionLevel: 'L', margin: 1 })); setHint(s.mobile); await check(s.qr);
+        }}>{t('Sample QR (demo signer)', 'नमूना QR (डेमो)')}</button>
+      </div>
+      {img && <img src={img} alt={t('Sample Secure QR', 'नमूना सिक्योर QR')} className="mx-auto my-2 w-48" />}
+      <textarea aria-label={t('Secure QR digits', 'सिक्योर QR अंक')} className="w-full rounded-lg border p-2 font-mono text-xs" rows={2} placeholder={t('…or paste the QR’s long number', '…या QR की लंबी संख्या चिपकाएँ')} value={qr} onChange={(e) => check(e.target.value.trim())} />
+      {err && <p role="alert" className="text-sm text-sindoor">{err}</p>}
+      {d && (
+        <div className="mt-2 rounded-lg bg-teal-soft p-3" data-testid="secure-qr-preview">
+          <p className="font-semibold text-teal">✓ {t('Signature verified on this phone', 'हस्ताक्षर इसी फ़ोन पर सत्यापित')} — {d.signer.name}</p>
+          {d.signer.simulated && <p className="text-xs text-[#6b6780]">{t('Simulated signer for the demo. Real cards verify against UIDAI’s certificate when the operator installs it.', 'डेमो के लिए सिम्युलेटेड हस्ताक्षरकर्ता। असली कार्ड UIDAI प्रमाणपत्र से सत्यापित होते हैं।')}</p>}
+          <div className="mt-2 flex gap-3">
+            {showPhoto && <img src={`data:${d.photo!.mime};base64,${btoa(String.fromCharCode(...d.photo!.bytes))}`} alt="" className="h-20 w-16 rounded object-cover" />}
+            <dl className="text-sm">
+              <div><b>{f.name}</b> · {f.gender} · {C.secureQrDob(f.dob ?? '')}</div>
+              <div>xxxx-xxxx-{d.uidLast4}</div>
+              <div>{[f.house, f.street, f.vtc, f.district, f.state, f.pincode].filter(Boolean).join(', ')}</div>
+              {d.generatedAt && <div className="text-xs text-[#6b6780]">{t('QR generated', 'QR बना')} {d.generatedAt.slice(0, 10)}</div>}
+            </dl>
+          </div>
+          <label className="mt-3 block text-sm font-semibold">{t('Mobile number registered with this Aadhaar', 'इस आधार से जुड़ा मोबाइल नंबर')}
+            <input inputMode="numeric" className="mt-1 w-full rounded-lg border p-2" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder={hint ? `${t('demo', 'डेमो')}: ${hint}` : '98xxxxxxxx'} />
+          </label>
+          <p className="text-xs text-[#6b6780]">{t('A photocopy of someone’s card is not enough: the issuer checks this against the hash inside the QR. 5 wrong tries lock the QR.', 'किसी के कार्ड की फ़ोटोकॉपी काफ़ी नहीं: जारीकर्ता इसे QR के अंदर के हैश से मिलाता है। 5 गलत प्रयास पर QR लॉक।')}</p>
+          <button className="btn-primary mt-2 w-full" disabled={busy || mobile.replace(/\D/g, '').length < 10} onClick={() => run(t('Creating your Aadhaar VC…', 'आपका आधार VC बन रहा है…'), () => ops.importSecureQr(w, qr, mobile))}>
+            {t('Create my Aadhaar VC', 'मेरा आधार VC बनाएँ')}
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
