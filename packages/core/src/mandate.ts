@@ -6,6 +6,7 @@
  *
  * Redelegation can only narrow the scope (object-capability attenuation, as in UCAN / ERC-7710 caveats).
  */
+import { validateActivation, validateCosign, type ActivationRule, type CosignRule } from './raksha';
 import type { JWK } from 'jose';
 import { VCT } from './catalog';
 import { epochSeconds, randomId } from './encoding';
@@ -35,6 +36,10 @@ export interface MandateCaveats {
   max_depth: number;
   /** May an AI agent act under this mandate (directly or via redelegation)? */
   allow_agents: boolean;
+  /** Raksha: every use needs M-of-N family approvals. */
+  cosign?: CosignRule;
+  /** Raksha: dormant until incapacity is attested (or the principal stops checking in). */
+  activation?: ActivationRule;
 }
 
 export interface MandateDelegate {
@@ -113,6 +118,8 @@ function validateShape(scope: MandateScope, caveats: MandateCaveats) {
   }
   if (!scope.purposes?.length) throw new ProtocolError('mandate.scope_empty', 'A mandate needs at least one purpose');
   if (!scope.verifier_categories?.length) throw new ProtocolError('mandate.scope_empty', 'A mandate needs at least one verifier category');
+  validateCosign(caveats.cosign);
+  validateActivation(caveats.activation);
   if (!Number.isInteger(caveats.max_uses) || caveats.max_uses < 1 || caveats.max_uses > 100) {
     throw new ProtocolError('mandate.caveat_invalid', 'max_uses must be 1..100');
   }
