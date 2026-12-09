@@ -17,6 +17,13 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: API fuzz (deep)
+        run: FUZZ_RUNS=250 npm run test:api
+      - name: API black-box against a running server
+        run: |
+          PRATINIDHI_RATE_LIMIT=0 PORT=8799 DATA_DIR="$(mktemp -d)" npx tsx apps/server/src/main.ts &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8799/api/health && break; sleep 0.5; done
+          API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test --trace off

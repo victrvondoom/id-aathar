@@ -31,6 +31,19 @@ const PURPOSE_TEXT: Record<string, [string, string]> = {
   'pds.ration_collection': ['December ration: 35 kg rice/wheat (AAY)', 'दिसंबर का राशन: 35 किलो चावल/गेहूँ (AAY)'],
 };
 
+/** HTTP status for a protocol error code. Everything not listed is a 400 (the request was understood and refused). */
+export function statusFor(code: string): 400 | 401 | 403 | 404 | 405 | 413 | 415 | 429 | 500 {
+  if (code === 'request.content_type') return 415;
+  if (code === 'request.method_not_allowed') return 405;
+  if (code === 'demo.disabled') return 403;
+  if (code === 'rate.limited' || code === 'secureqr.locked') return 429;
+  if (code === 'body.too_large') return 413;
+  if (code.startsWith('didauth.') || code === 'issuer.token_invalid') return 401;
+  if (code.endsWith('.unknown')) return 404; // the resource named in the URL (session, ask, drop, ...) does not exist
+  if (code.startsWith('server.')) return 500;
+  return 400;
+}
+
 export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean; persist?: boolean }) {
   const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
   const now = opts.now ?? (() => new Date());
@@ -208,7 +221,9 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     if (s.request.exp * 1000 < now().getTime()) throw new C.ProtocolError('session.expired');
     const reg = ovses.find((o) => o.id === s.ovse)!;
     s.status = 'processing'; // claimed synchronously: a concurrent response for the same nonce is refused above
-    const result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, env());
+    let result: C.VerificationResult;
+    try { result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, env()); }
+    catch (e) { s.status = 'pending'; throw e; } // a crash in verification must not leave the request stuck in 'processing'
     if (result.ok && result.actor.kind === 'delegate') {
       // Atomic consume on every link: rejects replays and exhausted mandates (double-spend prevention).
       const links = result.actor.chain.map((l) => mandates.get(l.jti)!);
@@ -258,7 +273,13 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   const seenAuth = new Map<string, number>();
   /** DID-auth with replay protection: each token (jti) is accepted once within its 5-minute life. */
   async function didAuth(token: string, aud: string) {
-    const did = await C.verifyDidAuth(token, aud, now());
+    let did: string;
+    try { did = await C.verifyDidAuth(token, aud, now()); }
+    catch (e) {
+      // Any failure to authenticate (bad key type, alg, encoding) is a 401 under one namespace, whatever layer raised it.
+      const code = (e as C.ProtocolError).code;
+      throw code?.startsWith('didauth.') ? e : new C.ProtocolError('didauth.invalid', (e as Error).message);
+    }
     const { jti, exp } = C.peekJwt<{ jti?: string; exp?: number }>(token, 'didauth').payload;
     if (!jti) throw new C.ProtocolError('didauth.no_jti');
     const t = now().getTime();
@@ -294,18 +315,44 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     if (++b.n > max) { c.header('Retry-After', String(Math.ceil((b.reset - t) / 1000))); return c.json({ error: 'rate.limited', message: 'Too many requests; try again in a minute' }, 429); }
     return next();
   };
-  app.use('/api/*', bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ error: 'body.too_large' }, 413) }));
+  app.use('/api/*', bodyLimit({ maxSize: 256 * 1024, onError: (c) => {
+    // The rest of the oversized body is still unread on the socket: close it, or the client's next keep-alive request fails.
+    c.header('Connection', 'close');
+    return c.json({ error: 'body.too_large', message: 'Request body over 256 KiB' }, 413);
+  } }));
+  // CSRF hardening: every API POST must declare a JSON body. Browsers cannot send application/json cross-site
+  // without a CORS preflight (which this server never grants), so forms and text/plain beacons are refused here.
+  app.use('/api/*', async (c, next) => {
+    if (c.req.method !== 'POST') return next();
+    const ct = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (ct !== 'application/json') return c.json({ error: 'request.content_type', message: 'Send the body as application/json' }, 415);
+    return next();
+  });
   app.use('/api/*', limit('all', 1200));
   for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/demo/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
   /** Simulator-only authority actions (civil registry, medical board, reader certs) are off when PRATINIDHI_DEMO=0. */
   const demoOnly = () => { if (!demo) throw new C.ProtocolError('demo.disabled', 'Simulated authority endpoint disabled (PRATINIDHI_DEMO=0)'); };
   const baseOf = (url: string) => new URL(url).origin;
+  // One error shape for every failure: { error: <dotted.code>, message, fields? }, with an HTTP status derived from the code.
   app.onError((e, c) => {
-    const code = (e as C.ProtocolError).code ?? 'server.error';
-    const status = e instanceof z.ZodError ? 400 : code.startsWith('server') ? 500 : code === 'demo.disabled' ? 403 : 400;
-    return c.json({ error: code, message: e instanceof z.ZodError ? 'Invalid request body' : e.message }, status);
+    if (e instanceof z.ZodError) {
+      const fields = [...new Set(e.issues.map((i) => i.path.join('.') || '(body)'))].slice(0, 10);
+      return c.json({ error: 'request.invalid', message: `Invalid request body: ${fields.join(', ')}`, fields }, 400);
+    }
+    const code = (e as C.ProtocolError).code;
+    if (!code) {
+      // Unexpected exception: log it, but never leak internals (stack, file paths, library messages) to the client.
+      console.error('[pratinidhi] unhandled', c.req.method, c.req.path, e);
+      return c.json({ error: 'server.error', message: 'Internal error' }, 500);
+    }
+    return c.json({ error: code, message: e.message }, statusFor(code));
   });
-  const body = async <T>(c: { req: { json: () => Promise<unknown> } }, schema: z.ZodType<T>) => schema.parse(await c.req.json());
+  /** Parses a JSON body (content type already enforced above): malformed JSON → 400 request.malformed_json, schema miss → 400 request.invalid. */
+  const body = async <T>(c: Context, schema: z.ZodType<T>) => {
+    let raw: unknown;
+    try { raw = JSON.parse(await c.req.text()); } catch { throw new C.ProtocolError('request.malformed_json', 'Request body is not valid JSON'); }
+    return schema.parse(raw);
+  };
 
   app.get('/api/health', (c) => c.json({ ok: true, llm: !!process.env.ANTHROPIC_API_KEY }));
   app.get('/api/registry', (c) => c.json(registry));
@@ -407,7 +454,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/ovse/requests/:rid/object', (c) => {
     const s = sessions.get(c.req.param('rid'));
-    if (!s) return c.json({ error: 'session.unknown' }, 404);
+    if (!s) return c.json({ error: 'session.unknown', message: 'Not found' }, 404);
     return c.body(s.jwt, 200, { 'content-type': 'application/oauth-authz-req+jwt' });
   });
   app.post('/api/ovse/requests/:rid/response', async (c) => {
@@ -417,7 +464,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/ovse/requests/:rid', (c) => {
     const s = sessions.get(c.req.param('rid'));
-    return s ? c.json({ id: s.id, ovse: s.ovse, status: s.status, result: redact(s.result), receipt: s.receipt, request: s.request, meta: s.meta }) : c.json({ error: 'session.unknown' }, 404);
+    return s ? c.json({ id: s.id, ovse: s.ovse, status: s.status, result: redact(s.result), receipt: s.receipt, request: s.request, meta: s.meta }) : c.json({ error: 'session.unknown', message: 'Not found' }, 404);
   });
   app.get('/api/ovse/:id/sessions', (c) => c.json([...sessions.values()].filter((s) => s.ovse === c.req.param('id')).sort((a, b) => b.createdAt - a.createdAt).slice(0, 30)
     .map((s) => ({ id: s.id, status: s.status, result: redact(s.result), receipt: s.receipt, purpose: s.request.purpose, meta: s.meta, createdAt: s.createdAt }))));
@@ -475,7 +522,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/status/mandates/:jti', (c) => {
     const m = mandates.get(c.req.param('jti'));
-    if (!m) return c.json({ error: 'status.unknown' }, 404);
+    if (!m) return c.json({ error: 'status.unknown', message: 'Not found' }, 404);
     const chain = chainOf(m.payload.jti);
     return c.json({ jti: m.payload.jti, revoked: chain.some((x) => x.revoked), uses: m.uses, max_uses: m.payload.caveats.max_uses, exp: m.payload.exp, dormant: chain.map(isDormant).some((d) => d === true) ? true : chain.some((x) => x.payload.caveats.activation) ? false : undefined });
   });
@@ -490,7 +537,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/relay/drops/:id', (c) => {
     const d = drops.get(c.req.param('id'));
-    return d && d.exp > Date.now() ? c.json({ ciphertext: d.ciphertext }) : c.json({ error: 'drop.unknown' }, 404);
+    return d && d.exp > Date.now() ? c.json({ ciphertext: d.ciphertext }) : c.json({ error: 'drop.unknown', message: 'Not found' }, 404);
   });
   app.get('/api/inbox', async (c) => {
     const did = await didAuth(c.req.query('auth') ?? '', 'pratinidhi:inbox');
@@ -585,7 +632,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/asks/:id', (c) => {
     const a = asks.get(c.req.param('id'));
-    return a ? c.json({ id: a.id, kind: a.kind, answers: Object.values(a.answers), answered: Object.keys(a.answers).length, of: a.to.length }) : c.json({ error: 'ask.unknown' }, 404);
+    return a ? c.json({ id: a.id, kind: a.kind, answers: Object.values(a.answers), answered: Object.keys(a.answers).length, of: a.to.length }) : c.json({ error: 'ask.unknown', message: 'Not found' }, 404);
   });
   app.post('/api/asks/:id/decline', async (c) => {
     const a = asks.get(c.req.param('id'));
@@ -657,11 +704,12 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     if (!g || g.set.iss !== r.holder) throw new C.ProtocolError('recovery.guardians_changed', 'The guardian set changed; start again');
     // Each approval must verify on its own before it is kept.
     await C.verifyRecoveryApprovals({ set: { ...g.set, threshold: 1 }, approvals: [approval], recoveryId: r.id, newKeyThumbprint: r.newTp, now: now() });
-    if (r.status === 'approved') return c.json(recoveryView(r));
+    if (r.status === 'approved' || r.approvals.includes(approval)) return c.json(recoveryView(r)); // idempotent re-send
     r.approvals.push(approval);
     try {
       await C.verifyRecoveryApprovals({ set: g.set, approvals: r.approvals, recoveryId: r.id, newKeyThumbprint: r.newTp, now: now() });
     } catch { return c.json(recoveryView(r)); }
+    if ((r as Recovery).status === 'approved') return c.json(recoveryView(r)); // a concurrent approval already completed it: issue one offer only
     // Threshold met: revoke every old copy (the stolen phone and all letters rooted in it), offer a fresh VC to the new key.
     let n = 0;
     for (const [idx, v] of issued) if (v.residentId === r.residentId) n += deactivate(idx);
@@ -822,5 +870,14 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   const root = new Hono();
   root.use('*', async (c, next) => { await next(); if (c.req.method !== 'GET') await flush(); });
   root.route('/', app);
+  // Unknown API paths answer in the API's own JSON shape (never the SPA's index.html): 405 + Allow when the path
+  // exists under another method, else 404.
+  const table = app.routes.filter((r) => r.method !== 'ALL' && r.path.startsWith('/api/'))
+    .map((r) => ({ method: r.method, re: new RegExp('^' + r.path.split('/').map((seg) => seg.startsWith(':') ? '[^/]+' : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/') + '$') }));
+  root.all('/api/*', (c) => {
+    const allow = [...new Set(table.filter((r) => r.re.test(c.req.path)).map((r) => r.method))];
+    if (allow.length) { if (allow.includes('GET')) allow.push('HEAD'); c.header('Allow', allow.join(', ')); return c.json({ error: 'request.method_not_allowed', message: `Use ${allow.join(' or ')}` }, 405); }
+    return c.json({ error: 'route.unknown', message: 'No such API endpoint' }, 404);
+  });
   return { app: root, keys, flush };
 }
