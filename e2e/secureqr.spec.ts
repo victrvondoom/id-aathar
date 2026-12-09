@@ -39,9 +39,9 @@ test('Aadhaar Secure QR → VC: on-device signature check, photo-of-QR decode, m
   await page.screenshot({ path: 'docs/screenshots/20-secure-qr-vc.png' });
 
   // Assurance: the bank's KYC needs a face-verified Aadhaar. Kavach says so before anything is shared; one face check upgrades.
-  const s = await (await page.request.post('/api/ovse/ovse:aravali-kisan-bank/requests', { data: { purpose: 'banking.document_collection', claimSets: [['ResidentName', 'MaskedUID']] } })).json();
-  await page.getByPlaceholder('openid4vp://?request_uri=…').fill(s.link);
-  await page.getByRole('button', { name: 'Check request' }).click();
+  await page.goto('/raksha');
+  await page.getByTestId('desk-5').getByRole('button', { name: 'Create request' }).click();
+  await page.getByTestId('desk-link-5').click();
   const sheet = page.getByRole('dialog');
   await expect(sheet).toContainText('needs a face-verified Aadhaar');
   await expect(sheet.getByRole('button', { name: 'Share these' })).toHaveCount(0);
@@ -50,4 +50,6 @@ test('Aadhaar Secure QR → VC: on-device signature check, photo-of-QR decode, m
   await expect(sheet).not.toContainText('needs a face-verified Aadhaar');
   await sheet.getByRole('button', { name: 'Share these' }).click();
   await expect(sheet.getByTestId('share-result')).toContainText('Shared and verified');
+  await page.goto('/raksha');
+  await expect(page.getByTestId('desk-5')).toContainText('Verified');
 });
