@@ -3,6 +3,7 @@ import * as C from '@pratinidhi/core';
 import { Hash, Shell } from '../ui/Shell';
 import { useLang } from '../lib/i18n';
 import { api } from '../lib/api';
+import { loadWallet } from '../lib/store';
 
 type Trace = { step: string; detail: string; ok: boolean };
 type Task = { instruction: string; ok: boolean; trace: Trace[]; ts?: string };
@@ -13,12 +14,18 @@ export function AgentPage() {
   const [text, setText] = useState('Book a cataract check-up for Amma at a hospital near Jhunjhunu');
   const [task, setTask] = useState<Task | null>(null);
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
   const load = () => api('/api/agent').then(setInfo);
   useEffect(() => { load(); const id = setInterval(load, 3000); return () => clearInterval(id); }, []);
 
   const go = async () => {
-    setBusy(true); setTask(null);
-    try { setTask(await api('/api/agent/tasks', { instruction: text })); } finally { setBusy(false); load(); }
+    setBusy(true); setTask(null); setErr('');
+    try {
+      // Instructions are signed by Ravi's wallet key (same device in this demo); the agent only obeys its grantors.
+      const ravi = await loadWallet('ravi', 'Ravi Kumar');
+      const auth = await C.createDidAuth({ key: ravi.key.privateKey, jwk: ravi.key.publicJwk, aud: 'pratinidhi:agent', now: new Date() });
+      setTask(await api('/api/agent/tasks', { instruction: text, auth }));
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); load(); }
   };
   return (
     <Shell tone="ink" title={t('Sahayak AI — agent console', 'सहायक AI — एजेंट कंसोल')} subtitle={t('An AI agent that can only act inside the permission letters it holds. Every step is checked by cryptography, not trust.', 'एक AI एजेंट जो केवल अपने अनुमति पत्रों के भीतर काम कर सकता है। हर कदम क्रिप्टोग्राफ़ी से जाँचा जाता है।')}>
@@ -51,6 +58,8 @@ export function AgentPage() {
             <button className="btn-primary" disabled={busy || text.length < 3} onClick={go}>{busy ? t('Working…', 'काम कर रहा है…') : t('Run task', 'काम शुरू करें')}</button>
             <button className="btn-ghost" onClick={() => setText('Get her bank passbook from the branch')}>{t('Try an out-of-scope task', 'दायरे से बाहर का काम आज़माएँ')}</button>
           </div>
+          <p className="mt-2 text-sm text-[#6b6780]">{t("Signed with Ravi's wallet key — Sahayak only takes instructions from people who gave it a permission letter.", 'रवि की वॉलेट कुंजी से हस्ताक्षरित — सहायक केवल अनुमति पत्र देने वालों के निर्देश मानता है।')}</p>
+          {err && <p role="alert" className="mt-3 rounded-xl bg-sindoor-soft p-3 text-sindoor">{err}</p>}
           {task && (
             <ol className="mt-5 space-y-3" aria-live="polite" data-testid="trace">
               {task.trace.map((s, i) => (

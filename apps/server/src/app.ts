@@ -351,8 +351,11 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     return c.json({ accepted: last.jti, label: last.label });
   });
   app.post('/api/agent/tasks', async (c) => {
-    const { instruction } = await body(c, z.object({ instruction: z.string().min(3).max(500) }));
-    const task = await runAgentTask(instruction, baseOf(c.req.url));
+    const { instruction, auth } = await body(c, z.object({ instruction: z.string().min(3).max(500), auth: z.string().max(4000) }));
+    // Only a person who handed the agent a permission letter may instruct it, and only to use their letters.
+    const principal = await C.verifyDidAuth(auth, 'pratinidhi:agent', now());
+    if (!agentState.bundles.some((b) => b.from.did === principal)) throw new C.ProtocolError('agent.not_authorised', 'You have not given Sahayak any permission letter');
+    const task = await runAgentTask(instruction, baseOf(c.req.url), principal);
     agentState.tasks.push(task);
     return c.json(task);
   });
@@ -361,7 +364,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
    * Rule-based planner (Claude can replace the *planning*; tools below enforce the mandate either way):
    * understand → pick mandate → find registered OVSE → book slot → Kavach check → present → report.
    */
-  async function runAgentTask(instruction: string, base: string) {
+  async function runAgentTask(instruction: string, base: string, principal: string) {
     const trace: Array<{ step: string; detail: string; ok: boolean }> = [];
     const t = instruction.toLowerCase();
     const purpose = /eye|cataract|hospital|doctor|appointment|आँख|आंख|मोतियाबिंद|अस्पताल|डॉक्टर/.test(t) ? 'healthcare.appointment'
@@ -369,6 +372,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     trace.push({ step: 'Understand request', detail: purpose ? `Intent: ${C.purposeLabel(purpose)}` : 'Could not map the request to a supported task', ok: !!purpose });
     if (!purpose) return { instruction, ok: false, trace };
     const usable = agentState.bundles.filter((b) => {
+      if (b.from.did !== principal) return false;
       const m = C.decodeMandate(b.chain[b.chain.length - 1]!);
       const rec = mandates.get(m.jti);
       return m.scope.purposes.includes(purpose) && rec && !chainOf(m.jti).some((x) => x.revoked) && m.exp * 1000 > now().getTime();

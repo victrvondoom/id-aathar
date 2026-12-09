@@ -87,7 +87,10 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     const { id } = (await call('/api/relay/drops', { body: { ciphertext: drop.ciphertext } })).json;
     expect((await call('/api/agent/accept', { body: { dropId: id, key: drop.key } })).status).toBe(200);
 
-    const t1 = (await call('/api/agent/tasks', { body: { instruction: 'Book an eye check-up for Amma at a hospital near Jhunjhunu' } })).json;
+    const agentAuth = async (k: typeof ravi) => C.createDidAuth({ key: k.privateKey, jwk: k.publicJwk, aud: 'pratinidhi:agent', now: new Date() });
+    // Strangers (even the principal, who gave the agent nothing directly) cannot instruct the agent
+    expect((await call('/api/agent/tasks', { body: { instruction: 'Book an eye check-up', auth: await agentAuth(kamla) } })).status).toBe(400);
+    const t1 = (await call('/api/agent/tasks', { body: { instruction: 'Book an eye check-up for Amma at a hospital near Jhunjhunu', auth: await agentAuth(ravi) } })).json;
     expect(t1.ok, JSON.stringify(t1.trace)).toBe(true);
     const sess = (await call(`/api/ovse/requests/${t1.session}`)).json;
     expect(sess.result.actor.kind).toBe('delegate');
@@ -101,7 +104,7 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     expect(inbox.some((m: any) => m.kind === 'mandate.used')).toBe(true);
 
     // max_uses=1 → second task fails
-    const t2 = (await call('/api/agent/tasks', { body: { instruction: 'Book another eye appointment' } })).json;
+    const t2 = (await call('/api/agent/tasks', { body: { instruction: 'Book another eye appointment', auth: await agentAuth(ravi) } })).json;
     expect(t2.ok).toBe(false);
 
     // Ravi cannot revoke Kamla's root; Kamla can, cascading to the agent link
