@@ -21,6 +21,7 @@
 4. The agent books. The hospital sees the chain UIDAI → Kamla → Ravi → Sahayak and every verification check passes.
 5. Kamla's phone gets the receipt. She revokes, and the agent is stopped instantly.
 6. A scam request is blocked in Hindi, out loud.
+7. Raksha: Ravi's ₹80,000 withdrawal stalls until Meena co-signs. The pension office needs Kamla's own face check. The ration shop and hospital compare notes and can't link her. The medical board wakes the sleeping incapacity letter. After a simulated death registration, the ration letter stops working.
 
 ## 4. Why it wins (45 s)
 - Takes the best-proven blockchain primitives (ERC-7710 caveats, UCAN attenuation, nullifiers, revoke.cash, Blockaid simulation, ERC-8004 agent registry, Certificate Transparency, EAS) and rebuilds them on Aadhaar VC rails. No chain, no gas, no tokens.

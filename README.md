@@ -18,6 +18,12 @@ Pratinidhi turns the Aadhaar Verifiable Credential into **permission letters** (
 | ERC-8004 agent registry | Registered AI agents; unregistered agents are rejected |
 | Certificate Transparency | RFC 6962 Merkle log of grant / use / revoke events, with inclusion proofs |
 | EAS attestations | Verifier-signed DPDP consent receipts delivered to the principal's inbox |
+| Safe multisig (M-of-N) | **Raksha co-sign**: a high-value withdrawal needs the elder's nominee *and* a second family member to approve that exact request |
+| Dead-man / social-recovery switch | **Incapacity switch**: a sleeping mandate wakes only on a District Medical Board certificate (MHCA 2017) or after N days without heartbeats |
+| Liveness / proof of humanity | **Proof of life**: pension and ration requests need a fresh face-check presence token signed by the principal's own key |
+| Stealth addresses | **Unlinkable copies**: batch-issued Aadhaar VCs, each with its own key, id, status index and salts; each verifier always gets the same private copy and no two verifiers can link them |
+
+Raksha desk (`/raksha`, simulated OVSEs): bank, pension office, ration shop, hospital, medical board, collusion test, and a simulated civil-registration death notice that deactivates every copy.
 
 Standards: SD-JWT VC (UIDAI claim names such as `ResidentName`, `AgeAbove75`), OID4VCI pre-authorised code with proof of possession, OID4VP request-by-reference with DCQL `claim_sets` and `direct_post`, `did:jwk`, ES256. Wallet keys are non-extractable WebCrypto keys stored in IndexedDB. Permission letters travel through an AES-GCM drop whose key sits in the URL fragment, so the relay only ever sees ciphertext.
 

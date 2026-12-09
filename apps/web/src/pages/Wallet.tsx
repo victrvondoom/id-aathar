@@ -34,6 +34,9 @@ export function WalletPage() {
   useEffect(() => { refresh(); }, [refresh]);
   // Every time the principal opens her wallet she checks in: incapacity mandates keep sleeping.
   useEffect(() => { if (w && w.credentials.length) ops.heartbeat(w); }, [w?.did, w?.credentials.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A second letter link differs only in its #fragment: same-document navigation, so listen for it.
+  const [hash, setHash] = useState(location.hash);
+  useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f); }, []);
   // Incoming verification request (?request_uri=) or permission letter (#drop=…&k=…)
   useEffect(() => {
     if (!w) return;
@@ -48,7 +51,7 @@ export function WalletPage() {
         setTab('permissions');
       });
     }
-  }, [w?.profile]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [w?.profile, hash, params.get('request_uri')]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!w) return <Shell title="…">{null}</Shell>;
   const aadhaar = w.credentials.find((c) => c.vct === C.VCT.AADHAAR);
@@ -282,6 +285,7 @@ function Inbox({ w, run }: { w: W; run: (l: string, f: () => Promise<unknown>) =
               {m.kind === 'cosign.requested' && (<>
                 <b>{t(`${d.from} wants to use "${d.label}" at ${vname(d)}`, `${d.from} "${d.label}" का उपयोग ${vname(d)} पर करना चाहते हैं`)}</b>
                 <span className="block">{lang === 'hi' ? d.purpose?.text_hi : d.purpose?.text_en}</span>
+                {!open && <span className="chip mt-2 bg-white">✓ {t('Answered', 'उत्तर दिया')}</span>}
                 {open && <div className="mt-2 flex gap-2">
                   <button className="btn-primary" onClick={() => run(t('Signing approval…', 'स्वीकृति…'), async () => { await ops.approveCosign(w, d); mark(d.ask); })}>{t('Approve this one time', 'केवल इस बार स्वीकृति दें')}</button>
                   <button className="btn-ghost" onClick={() => run('…', async () => { await ops.declineAsk(w, d.ask); mark(d.ask); })}>{t('Decline', 'मना करें')}</button>
@@ -290,7 +294,8 @@ function Inbox({ w, run }: { w: W; run: (l: string, f: () => Promise<unknown>) =
               {m.kind === 'presence.requested' && (<>
                 <b>{t(`${d.from} is submitting your ${d.purpose?.text_en ?? 'certificate'} at ${vname(d)}.`, `${d.from} ${vname(d)} पर आपका ${d.purpose?.text_hi ?? 'प्रमाण'} जमा कर रहे हैं।`)}</b>
                 <span className="block">{t('Only you can confirm you are alive and agree. Look at the camera.', 'केवल आप पुष्टि कर सकती हैं कि आप जीवित हैं और सहमत हैं। कैमरे की ओर देखें।')}</span>
-                {open && <FaceCheck label={t("It's me — confirm", 'मैं ही हूँ — पुष्टि करें')} onDone={async () => { await run('…', async () => { await ops.confirmPresence(w, d); mark(d.ask); }); }} />}
+                {open ? <FaceCheck label={t("It's me — confirm", 'मैं ही हूँ — पुष्टि करें')} onDone={async () => { await run('…', async () => { await ops.confirmPresence(w, d); mark(d.ask); }); }} />
+                  : <span className="chip mt-2 bg-teal text-white">✓ {t('Confirmed', 'पुष्टि हुई')}</span>}
               </>)}
               {m.kind === 'cosign.declined' && <>{t(`A family member declined a co-sign request for "${d.label ?? ''}". If you did not expect this, revoke the permission.`, `परिवार के एक सदस्य ने "${d.label ?? ''}" की सह-स्वीकृति से मना किया। अगर आपको यह अपेक्षित नहीं था, तो अनुमति रद्द करें।`)}</>}
               {m.kind.endsWith('.answered') && <>{t('Your request was answered.', 'आपके अनुरोध का उत्तर मिला।')}</>}

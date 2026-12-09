@@ -72,7 +72,15 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
     let chosen = primary;
     if (single && trust === 'registered') {
       const pick = C.pickPairwiseCopy(w.credentials, w.pairwiseMap ?? {}, request.client_id, vct);
-      if (pick.cred) { chosen = pick.cred; w.pairwiseMap = pick.assignments; }
+      if (pick.cred) {
+        chosen = pick.cred;
+        if (pick.assignments !== w.pairwiseMap) {
+          // Persist immediately: the wallet object is reloaded from IndexedDB before sharing, and an unsaved
+          // assignment would hand the same "fresh" copy to the next verifier, making Kamla linkable.
+          w.pairwiseMap = pick.assignments;
+          await saveWallet(w);
+        }
+      }
     }
     held.push({ id: chosen.id, vct, sdJwt: chosen.sdJwt, key: chosen.key ?? w.key, pairwise: chosen.pairwise });
   }

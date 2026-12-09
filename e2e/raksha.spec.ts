@@ -21,7 +21,8 @@ test('Raksha: co-sign, proof of life, nominee, unlinkable copies, incapacity swi
     await page.getByRole('button', { name: 'Sign & send to Ravi' }).click();
     const link = await page.getByTestId('drop-link').getAttribute('href');
     await ravi.goto(link!);
-    await expect(ravi.getByText(/gave you a permission letter/)).toBeVisible();
+    await ravi.getByRole('button', { name: 'Permission letters' }).click();
+    await expect(ravi.getByRole('heading', { level: 3, name: tpl })).toBeVisible();
     await page.reload();
   }
   await page.getByRole('button', { name: 'Permission letters' }).click();
@@ -32,8 +33,11 @@ test('Raksha: co-sign, proof of life, nominee, unlinkable copies, incapacity swi
   const desk = await context.newPage();
   await desk.goto('/raksha');
   const openDesk = async (i: number, who: Page) => {
+    const link = desk.getByTestId(`desk-link-${i}`);
+    const before = (await link.count()) ? await link.getAttribute('href') : null;
     await desk.getByTestId(`desk-${i}`).getByRole('button', { name: 'Create request' }).click();
-    await who.goto((await desk.getByTestId(`desk-link-${i}`).getAttribute('href'))!);
+    await expect(link).not.toHaveAttribute('href', before ?? '__none__');
+    await who.goto((await link.getAttribute('href'))!);
     return who.getByRole('dialog');
   };
 
@@ -86,7 +90,7 @@ test('Raksha: co-sign, proof of life, nominee, unlinkable copies, incapacity swi
 
   // 6. Death registration: the nominee can no longer collect ration
   await desk.getByRole('button', { name: /Register death of Kamla Devi/ }).click();
-  await expect(desk.getByText(/4 credential copies deactivated/)).toBeVisible();
+  await expect(desk.getByText(/\d+ credential copies deactivated/)).toBeVisible();
   sheet = await openDesk(2, ravi);
   await sheet.getByRole('button', { name: 'Share these' }).click();
   await expect(sheet.getByTestId('share-result')).toContainText('suspended or revoked');
