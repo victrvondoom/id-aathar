@@ -9,6 +9,8 @@ import { z } from 'zod';
 import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
 import { loadKeys, type ServerKeys } from './keys';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 type Session = {
   id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
@@ -28,7 +30,7 @@ const PURPOSE_TEXT: Record<string, [string, string]> = {
   'pds.ration_collection': ['December ration: 35 kg rice/wheat (AAY)', 'दिसंबर का राशन: 35 किलो चावल/गेहूँ (AAY)'],
 };
 
-export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean }) {
+export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean; persist?: boolean }) {
   const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
   const now = opts.now ?? (() => new Date());
   const keys: ServerKeys = await loadKeys(opts.dataDir);
@@ -278,7 +280,9 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   const buckets = new Map<string, { n: number; reset: number }>();
   const limit = (scope: string, max: number) => async (c: Context, next: Next) => {
     if (opts.rateLimit === false) return next();
-    const ip = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? 'local';
+    // Behind a reverse proxy set TRUST_PROXY=1 so limits apply per real client (first X-Forwarded-For hop).
+    const fwd = process.env.TRUST_PROXY === '1' ? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() : undefined;
+    const ip = fwd || ((c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? 'local');
     const k = `${scope}|${ip}`, t = Date.now();
     const b = buckets.get(k);
     if (!b || b.reset < t) { if (buckets.size > 10_000) buckets.clear(); buckets.set(k, { n: 1, reset: t + 60_000 }); return next(); }
@@ -727,5 +731,52 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return { instruction, ok: done.status === 'verified', trace, session: sess.id, ts: now().toISOString() };
   }
 
-  return { app, keys };
+  // ---------------------------------------------------------------- Persistence
+  // Durable state (status bits, credential index, mandates, transparency log, check-ins, guardians, recoveries,
+  // inboxes, unused offers) is snapshotted to DATA_DIR/state.json after every write request, atomically.
+  // Short-lived state (verifier sessions, tokens, relay drops, asks, the agent's custody) is not.
+  const stateFile = join(opts.dataDir, 'state.json');
+  const snapshot = () => JSON.stringify({
+    v: 1,
+    statusBits: C.b64u.encode(statusBits),
+    issued: [...issued],
+    mandates: [...mandates].map(([k, m]) => [k, { ...m, consumed: [...m.consumed] }]),
+    log: { leaves: logLeaves.map((l) => C.b64u.encode(l)), events: logEvents },
+    lastSeen: [...lastSeen], guardianSets: [...guardianSets], recoveries: [...recoveries],
+    inbox: [...inbox], offers: [...offers].filter(([, o]) => !o.used),
+  });
+  let saving: Promise<void> | null = null, dirty = false;
+  async function flush() {
+    if (opts.persist === false) return;
+    if (saving) { dirty = true; return saving; }
+    saving = (async () => {
+      do {
+        dirty = false;
+        await mkdir(opts.dataDir, { recursive: true });
+        await writeFile(stateFile + '.tmp', snapshot(), { mode: 0o600 });
+        await rename(stateFile + '.tmp', stateFile);
+      } while (dirty);
+    })().finally(() => { saving = null; });
+    return saving;
+  }
+  if (opts.persist !== false) {
+    try {
+      const j = JSON.parse(await readFile(stateFile, 'utf8'));
+      statusBits.set(C.b64u.decode(j.statusBits));
+      for (const [k, v] of j.issued) issued.set(k, v);
+      for (const [k, m] of j.mandates) mandates.set(k, { ...m, consumed: new Set(m.consumed) });
+      logLeaves.push(...j.log.leaves.map((l: string) => C.b64u.decode(l))); logEvents.push(...j.log.events);
+      for (const [k, v] of j.lastSeen) lastSeen.set(k, v);
+      for (const [k, v] of j.guardianSets) guardianSets.set(k, v);
+      for (const [k, v] of j.recoveries) recoveries.set(k, v);
+      for (const [k, v] of j.inbox) inbox.set(k, v);
+      for (const [k, v] of j.offers) offers.set(k, v);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not read ${stateFile}: ${(e as Error).message}`);
+    }
+  }
+  const root = new Hono();
+  root.use('*', async (c, next) => { await next(); if (c.req.method !== 'GET') await flush(); });
+  root.route('/', app);
+  return { app: root, keys, flush };
 }
