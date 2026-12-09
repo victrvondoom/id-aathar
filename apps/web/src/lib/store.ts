@@ -1,6 +1,7 @@
 import * as C from '@pratinidhi/core';
 
-export interface StoredCredential { id: string; vct: string; sdJwt: string; receivedAt: string }
+/** `pairwise` copies have their own key and are shown to one verifier each (unlinkable). */
+export interface StoredCredential { id: string; vct: string; sdJwt: string; receivedAt: string; pairwise?: boolean; key?: C.SigningKey }
 export interface GivenMandate { jwt: string; payload: C.MandatePayload; toName: string; parentJti?: string }
 export interface HeldMandate { bundle: C.MandateBundle; jti: string; receivedAt: string }
 export interface Wallet {
@@ -13,6 +14,8 @@ export interface Wallet {
   held: HeldMandate[];
   receipts: string[];
   ledger: C.LedgerEntry[];
+  /** `${vct}|${client_id}` → pairwise credential id */
+  pairwiseMap?: Record<string, string>;
 }
 
 const DB = 'pratinidhi-wallet';

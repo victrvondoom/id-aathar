@@ -13,6 +13,8 @@ const base: Resident[] = [
     address: { House: '14', Street: 'Gandhi Chowk', Vtc: 'Jhunjhunu', District: 'Jhunjhunu', State: 'Rajasthan', Pincode: '333001' }, stateCode: 'RJ', photo: avatar('KD', 280) },
   { id: 'ravi', demoUid: 'xxxx-xxxx-1937', ResidentName: 'Ravi Kumar', LocalResidentName: 'रवि कुमार', dob: '1984-07-22', gender: 'M',
     address: { House: '402', Street: '5th Cross, HSR Layout', Vtc: 'Bengaluru', District: 'Bengaluru Urban', State: 'Karnataka', Pincode: '560102' }, stateCode: 'KA', photo: avatar('RK', 170) },
+  { id: 'meena', demoUid: 'xxxx-xxxx-6402', ResidentName: 'Meena Sharma', LocalResidentName: 'मीना शर्मा', dob: '1979-11-02', gender: 'F',
+    address: { House: 'B-7', Street: 'Kothrud', Vtc: 'Pune', District: 'Pune', State: 'Maharashtra', Pincode: '411038' }, stateCode: 'MH', photo: avatar('MS', 30) },
 ];
 
 export const RESIDENTS = base.map((r) => ({

@@ -33,6 +33,19 @@ export function HomePage() {
         <p className="mt-1 text-[#4b4760]">{t('A fake "Aadhaar KYC Update Kendra" threatens suspension and asks for everything. See what Kamla’s wallet does — in Hindi, out loud.', 'एक नकली "आधार KYC अपडेट केंद्र" निलंबन की धमकी देकर सब कुछ माँगता है। देखें कमला का वॉलेट क्या करता है — हिंदी में, बोलकर।')}</p>
         <button className="btn-danger mt-3" onClick={scam}>{t('Simulate scam request', 'धोखाधड़ी अनुरोध आज़माएँ')}</button>
       </section>
+      <section className="card mt-5 border-violet">
+        <h2 className="text-xl font-bold text-violet">{t('Raksha: protections for the most vulnerable', 'रक्षा: सबसे कमज़ोर लोगों की सुरक्षा')}</h2>
+        <ul className="mt-2 grid gap-2 md:grid-cols-2">
+          {([
+            ['Family co-sign (Safe multisig)', 'A ₹80,000 withdrawal needs Ravi and Meena, so one relative can\'t drain Amma\'s account.', 'परिवार की सह-स्वीकृति', '₹80,000 निकासी के लिए रवि और मीना दोनों चाहिए।'],
+            ['Proof of life (nominee ≠ stand-in)', 'Ravi files the pension life certificate, but only Amma\'s own key can sign "I am alive".', 'जीवन प्रमाण', 'रवि जमा करते हैं, पर "मैं जीवित हूँ" केवल अम्मा की कुंजी से।'],
+            ["Incapacity switch (dead-man's switch)", 'A sleeping mandate that wakes only on a medical board certificate (MHCA 2017) or 30 days of silence.', 'अक्षमता स्विच', 'मेडिकल बोर्ड प्रमाण या 30 दिन की चुप्पी पर ही सक्रिय।'],
+            ['Unlinkable copies (stealth addresses)', 'Each office sees a different copy of her card, so the hospital and ration shop can\'t correlate her.', 'अलग-अलग प्रतियाँ', 'हर कार्यालय को कार्ड की अलग प्रति — आपस में मिलान नहीं।'],
+          ] as const).map(([a, b, c, d]) => <li key={a} className="rounded-xl bg-violet-soft p-3"><b>{t(a, c)}</b><span className="block text-sm">{t(b, d)}</span></li>)}
+        </ul>
+        <Link to="/raksha" className="btn-primary mt-3">{t('Open the Raksha desk', 'रक्षा डेस्क खोलें')}</Link>
+        <Link to="/wallet/meena" className="btn-ghost mt-3 ml-2">{t("Meena's wallet (daughter, Pune)", 'मीना का वॉलेट (बेटी, पुणे)')}</Link>
+      </section>
       <section className="mt-5 grid gap-3 text-sm md:grid-cols-3">
         {[
           ['SD-JWT VC · OID4VCI · OID4VP + DCQL', 'Open standards, Aadhaar claim names'],

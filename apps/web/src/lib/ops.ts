@@ -1,6 +1,6 @@
 import * as C from '@pratinidhi/core';
 import { api } from './api';
-import { log, saveWallet, type Wallet } from './store';
+import { log, saveWallet, type StoredCredential, type Wallet } from './store';
 
 const PREAUTH = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
 const statusBase = () => `${location.origin}/api/status/mandates`;
@@ -9,25 +9,40 @@ export async function registry() {
   return (registryCache ??= await api<C.RegistrySnapshot>('/api/registry'));
 }
 
-/** OID4VCI pre-authorised code flow with a proof of possession of the wallet key. */
-export async function receiveCredential(w: Wallet, code: string, issuer: string) {
+/** OID4VCI pre-authorised code flow. `copies` extra pairwise copies are batch-issued, each to a fresh key. */
+export async function receiveCredential(w: Wallet, code: string, issuer: string, copies = 0) {
   const tok = await api('/api/issuers/token', { code });
-  const proof = await C.createIssuanceProof({ key: w.key.privateKey, jwk: w.key.publicJwk, issuer, nonce: tok.c_nonce, now: new Date() });
-  const { credentials } = await api('/api/issuers/credential', { proofs: { jwt: [proof] } }, { authorization: `Bearer ${tok.access_token}` });
-  const sdJwt = credentials[0].credential as string;
+  const extra = await Promise.all(Array.from({ length: copies }, () => C.generateSigningKey(false)));
+  const signers: C.SigningKey[] = [w.key, ...extra.map((k) => ({ privateKey: k.privateKey, publicJwk: k.publicJwk, kid: k.kid }))];
+  const proofs = await Promise.all(signers.map((k) => C.createIssuanceProof({ key: k.privateKey, jwk: k.publicJwk, issuer, nonce: tok.c_nonce, now: new Date() })));
+  const { credentials } = await api('/api/issuers/credential', { proofs: { jwt: proofs } }, { authorization: `Bearer ${tok.access_token}` });
   const reg = await registry();
-  const v = await C.verifySdJwt(sdJwt, { resolveIssuerJwk: async (iss) => reg.issuers.find((i) => i.id === iss)!.jwks[0]!, now: new Date() });
-  w.credentials = [...w.credentials.filter((c) => c.vct !== v.payload.vct), { id: crypto.randomUUID(), vct: v.payload.vct as string, sdJwt, receivedAt: new Date().toISOString() }];
-  await log(w, 'credential.received', { vct: v.payload.vct, issuer: v.payload.iss });
+  const received: StoredCredential[] = [];
+  for (const [i, c] of (credentials as Array<{ credential: string }>).entries()) {
+    const v = await C.verifySdJwt(c.credential, { resolveIssuerJwk: async (iss) => reg.issuers.find((x) => x.id === iss)!.jwks[0]!, now: new Date() });
+    received.push({ id: crypto.randomUUID(), vct: v.payload.vct as string, sdJwt: c.credential, receivedAt: new Date().toISOString(), ...(i > 0 ? { pairwise: true, key: signers[i] } : {}) });
+  }
+  const vct = received[0]!.vct;
+  w.credentials = [...w.credentials.filter((c) => c.vct !== vct), ...received];
+  w.pairwiseMap = Object.fromEntries(Object.entries(w.pairwiseMap ?? {}).filter(([k]) => !k.startsWith(vct + '|')));
+  await log(w, 'credential.received', { vct, issuer, copies: received.length });
   await saveWallet(w);
 }
 
 export async function getAadhaar(w: Wallet, residentId: string) {
   const offer = await api('/api/issuers/uidai/offer', { residentId, faceAuth: true });
-  await receiveCredential(w, offer.grants[PREAUTH]['pre-authorized_code'], C.SIM_ISSUERS.UIDAI);
+  await receiveCredential(w, offer.grants[PREAUTH]['pre-authorized_code'], C.SIM_ISSUERS.UIDAI, 3);
 }
 
-export interface LoadedRequest { jwt: string; request: C.RequestObject; trust: C.RequestTrust; registration: C.OvseRegistration | null; assessment: C.KavachAssessment }
+type Held = { id: string; vct: string; sdJwt: string; key: C.SigningKey; pairwise?: boolean };
+export interface LoadedRequest {
+  jwt: string; request: C.RequestObject; trust: C.RequestTrust; registration: C.OvseRegistration | null; assessment: C.KavachAssessment;
+  rid: string; held: Held[];
+  /** Acting for someone else under a held mandate. */
+  onBehalf?: { bundle: C.MandateBundle; jti: string; mandate: C.MandatePayload };
+}
+const ridOf = (r: C.RequestObject) => r.response_uri.match(/\/requests\/([^/]+)\/response/)?.[1] ?? '';
+
 export async function loadRequest(w: Wallet, requestUri: string): Promise<LoadedRequest> {
   const u = new URL(requestUri, location.origin);
   if (u.origin !== location.origin) throw new Error('This demo wallet only fetches requests from its own server.');
@@ -35,22 +50,76 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   const reg = await registry();
   const { request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.jwk ?? null, new Date());
   const registration = trust === 'registered' ? reg.ovses.find((o) => o.id === request.client_id) ?? null : null;
-  const assessment = await C.assessRequest({ request, trust, registration, held: w.credentials.map((c) => ({ id: c.id, vct: c.vct, sdJwt: c.sdJwt })), now: new Date() });
-  return { jwt, request, trust, registration, assessment };
+
+  // Acting for someone: a held mandate that covers this purpose and kind of verifier.
+  const cover = registration && w.held.find((h) => {
+    const m = C.decodeMandate(h.bundle.chain[h.bundle.chain.length - 1]!);
+    return m.scope.purposes.includes(request.purpose.code) && m.scope.verifier_categories.some((c) => registration.categories.includes(c)) && m.exp * 1000 > Date.now();
+  });
+  if (cover) {
+    const mandate = C.decodeMandate(cover.bundle.chain[cover.bundle.chain.length - 1]!);
+    const held = cover.bundle.credentials.map((c, i) => ({ id: `m${i}`, vct: c.vct, sdJwt: c.sdJwt, key: w.key }));
+    const assessment = await C.assessRequest({ request, trust, registration, held, mandateScope: mandate.scope, now: new Date() });
+    return { jwt, request, trust, registration, assessment, rid: ridOf(request), held, onBehalf: { bundle: cover.bundle, jti: cover.jti, mandate } };
+  }
+
+  // Self: a single-credential request gets this verifier's own pairwise copy (unlinkable to other verifiers).
+  // Composite requests need one holder key across credentials, so they use the primary copies.
+  const single = request.dcql_query.credentials.length === 1;
+  const held: Held[] = [];
+  for (const vct of new Set(w.credentials.map((c) => c.vct))) {
+    const primary = w.credentials.find((c) => c.vct === vct && !c.pairwise)!;
+    let chosen = primary;
+    if (single && trust === 'registered') {
+      const pick = C.pickPairwiseCopy(w.credentials, w.pairwiseMap ?? {}, request.client_id, vct);
+      if (pick.cred) { chosen = pick.cred; w.pairwiseMap = pick.assignments; }
+    }
+    held.push({ id: chosen.id, vct, sdJwt: chosen.sdJwt, key: chosen.key ?? w.key, pairwise: chosen.pairwise });
+  }
+  const assessment = await C.assessRequest({ request, trust, registration, held, now: new Date() });
+  return { jwt, request, trust, registration, assessment, rid: ridOf(request), held };
 }
 
-export async function share(w: Wallet, r: LoadedRequest) {
+export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: string[]; presence?: string } = {}) {
   if (!r.assessment.canShare) throw new Error('Kavach blocked this request');
+  const picked = r.assessment.plan.map((p) => r.held.find((h) => h.id === p.credentialId)!);
   const vp = await C.buildVpToken({
-    request: r.request, key: w.key.privateKey, now: new Date(),
-    selections: r.assessment.plan.map((p) => ({ queryId: p.queryId, sdJwt: w.credentials.find((c) => c.id === p.credentialId)!.sdJwt, claims: p.claims })),
+    request: r.request, key: r.onBehalf ? w.key.privateKey : picked[0]!.key.privateKey, now: new Date(),
+    chain: r.onBehalf?.bundle.chain, ...extras,
+    selections: r.assessment.plan.map((p, i) => ({ queryId: p.queryId, sdJwt: picked[i]!.sdJwt, claims: p.claims })),
   });
   const res = await api(r.request.response_uri, { vp_token: vp });
   if (res.receipt) w.receipts = [res.receipt, ...w.receipts];
-  await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status });
+  await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status, ...(r.onBehalf ? { on_behalf_of: r.onBehalf.bundle.principalName } : {}), ...(picked[0]?.pairwise ? { copy: 'pairwise' } : {}) });
   if (res.offer) await receiveCredential(w, res.offer, C.SIM_ISSUERS.NHA);
   await saveWallet(w);
   return res as { status: string; result: C.VerificationResult; offer?: string };
+}
+
+// ---------------------------------------------------------------- Raksha asks
+const didAuth = (w: Wallet, aud: string) => C.createDidAuth({ key: w.key.privateKey, jwk: w.key.publicJwk, aud, now: new Date() });
+export async function ask(w: Wallet, kind: 'cosign' | 'presence', r: LoadedRequest) {
+  return api<{ id: string; to: number }>('/api/asks', { kind, rid: r.rid, mandate: r.onBehalf?.jti, auth: await didAuth(w, 'pratinidhi:ask') });
+}
+export const askStatus = (id: string) => api<{ answers: string[]; answered: number; of: number }>(`/api/asks/${id}`);
+export async function approveCosign(w: Wallet, d: Record<string, any>) {
+  const token = await C.createApproval({ key: w.key.privateKey, jwk: w.key.publicJwk, mandate: d.mandate, clientId: d.client_id, nonce: d.nonce, purpose: d.purpose.code, now: new Date() });
+  await api(`/api/asks/${d.ask}/answer`, { token });
+  await log(w, 'shared', { cosigned: d.label, verifier: d.client_id });
+  await saveWallet(w);
+}
+/** Proof of life: signed by the key the Aadhaar VC is bound to, after (simulated) face liveness. */
+export async function confirmPresence(w: Wallet, d: Record<string, any>) {
+  const token = await C.createPresence({ key: w.key.privateKey, clientId: d.client_id, nonce: d.nonce, now: new Date() });
+  await api(`/api/asks/${d.ask}/answer`, { token });
+  await log(w, 'shared', { proof_of_life: d.verifier, via: d.from });
+  await saveWallet(w);
+}
+export async function declineAsk(w: Wallet, askId: string) {
+  await api(`/api/asks/${askId}/decline`, { auth: await didAuth(w, 'pratinidhi:ask') });
+}
+export async function heartbeat(w: Wallet) {
+  await api('/api/status/heartbeat', { auth: await didAuth(w, 'pratinidhi:heartbeat') }).catch(() => {});
 }
 
 export async function enrolPmjay(w: Wallet) {
@@ -66,6 +135,21 @@ export const TEMPLATES = {
   bank: {
     en: 'Collect pension passbook from my bank', hi: 'मेरे बैंक से पेंशन पासबुक लेना',
     scope: { claims: { [C.VCT.AADHAAR]: ['ResidentName', 'ResidentImage', 'MaskedUID'] }, purposes: ['banking.document_collection'], verifier_categories: ['bank'], states: ['RJ'] } as C.MandateScope,
+  },
+  withdrawal: {
+    en: 'Large withdrawals — only if Meena also approves (2 of 2)', hi: 'बड़ी रकम निकालना — तभी जब मीना भी स्वीकृति दें (2 में से 2)',
+    scope: { claims: { [C.VCT.AADHAAR]: ['ResidentName', 'MaskedUID'] }, purposes: ['banking.high_value_withdrawal'], verifier_categories: ['bank'], states: ['RJ'] } as C.MandateScope,
+    raksha: 'cosign' as const,
+  },
+  nominee: {
+    en: 'Pension life certificate & monthly ration (nominee)', hi: 'पेंशन जीवन प्रमाण पत्र और मासिक राशन (नामांकित)',
+    scope: { claims: { [C.VCT.AADHAAR]: ['ResidentName', 'MaskedUID'] }, purposes: ['pension.life_certificate', 'pds.ration_collection'], verifier_categories: ['pension', 'fps'], states: ['RJ'] } as C.MandateScope,
+    raksha: 'presence' as const,
+  },
+  incapacity: {
+    en: 'If I can no longer decide for myself (sleeps until a medical board confirms, or I stop checking in for 30 days)', hi: 'अगर मैं ख़ुद निर्णय न ले सकूँ (मेडिकल बोर्ड की पुष्टि या 30 दिन तक मेरी कोई हलचल न होने तक निष्क्रिय)',
+    scope: { claims: { [C.VCT.AADHAAR]: ['ResidentName', 'ResidentImage', 'MaskedUID'] }, purposes: ['banking.document_collection'], verifier_categories: ['bank'], states: ['RJ'] } as C.MandateScope,
+    raksha: 'incapacity' as const,
   },
 };
 export type TemplateId = keyof typeof TEMPLATES;
@@ -83,15 +167,22 @@ async function registerAndSend(w: Wallet, chain: string[], payload: C.MandatePay
   return { link: `${location.origin}/wallet/ravi#drop=${id}&k=${drop.key}` };
 }
 
-export async function grant(w: Wallet, to: { name: string; did: string; kind: 'human' | 'ai_agent' }, tpl: TemplateId, caveats: C.MandateCaveats, days: number) {
+export async function grant(w: Wallet, to: { name: string; did: string; kind: 'human' | 'ai_agent' }, tpl: TemplateId, caveats: C.MandateCaveats, days: number, cosigners: string[] = []) {
   const now = new Date();
+  const kind = (TEMPLATES[tpl] as { raksha?: string }).raksha;
+  if (kind === 'cosign') {
+    if (!cosigners.length) throw new Error('Open Meena\'s wallet once so she can be added as a co-signer.');
+    caveats = { ...caveats, cosign: { threshold: 2, signers: [to.did, ...cosigners] } };
+  }
+  if (kind === 'incapacity') caveats = { ...caveats, activation: { kind: 'incapacity', attester_categories: ['medical_board'], inactivity_days: 30 } };
   const label = TEMPLATES[tpl].en;
   const { jwt, payload } = await C.issueMandate({
     delegatorKey: w.key.privateKey, delegatorJwk: w.key.publicJwk, delegateJwk: C.jwkFromDid(to.did),
     delegate: { kind: to.kind, name: to.name, ...(to.kind === 'ai_agent' ? { agent_id: 'agent:sahayak' } : {}) },
     scope: TEMPLATES[tpl].scope, caveats, label, template: tpl, validFrom: now, validUntil: new Date(now.getTime() + days * 86400_000), statusBaseUri: statusBase(), now,
   });
-  return registerAndSend(w, [jwt], payload, w.credentials, w.name, to.name, to.kind === 'ai_agent');
+  // Delegated credentials must be the primary copies: the chain is rooted in the primary key.
+  return registerAndSend(w, [jwt], payload, w.credentials.filter((c) => !c.pairwise), w.name, to.name, to.kind === 'ai_agent');
 }
 
 export async function acceptDrop(w: Wallet, id: string, key: string) {
@@ -137,5 +228,5 @@ export async function inbox(w: Wallet) {
 }
 
 export async function mandateStatus(jti: string) {
-  return api<{ revoked: boolean; uses: number; max_uses: number; exp: number }>(`/api/status/mandates/${jti}`);
+  return api<{ revoked: boolean; uses: number; max_uses: number; exp: number; dormant?: boolean }>(`/api/status/mandates/${jti}`);
 }

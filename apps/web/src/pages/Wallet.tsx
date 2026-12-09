@@ -9,6 +9,7 @@ import * as ops from '../lib/ops';
 const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
   kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
   ravi: { name: 'Ravi Kumar', resident: 'ravi', hi: 'रवि कुमार' },
+  meena: { name: 'Meena Sharma', resident: 'meena', hi: 'मीना शर्मा' },
 };
 type Tab = 'home' | 'permissions' | 'history';
 
@@ -31,6 +32,8 @@ export function WalletPage() {
   };
 
   useEffect(() => { refresh(); }, [refresh]);
+  // Every time the principal opens her wallet she checks in: incapacity mandates keep sleeping.
+  useEffect(() => { if (w && w.credentials.length) ops.heartbeat(w); }, [w?.did, w?.credentials.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // Incoming verification request (?request_uri=) or permission letter (#drop=…&k=…)
   useEffect(() => {
     if (!w) return;
@@ -82,7 +85,7 @@ export function WalletPage() {
               <button className="btn-ghost w-full" disabled={!!busy} onClick={() => run('…', async () => setPending(await ops.enrolPmjay(w)))}>{t('Check eligibility', 'पात्रता जाँचें')}</button>
             </div>
           ))}
-          <Inbox w={w} />
+          <Inbox w={w} run={run} />
           <PasteRequest onLoad={(uri) => run(t('Reading request…', 'अनुरोध पढ़ रहे हैं…'), async () => setPending(await ops.loadRequest(w, uri)))} />
         </div>
       )}
@@ -159,12 +162,31 @@ const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor
 
 function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
   const { t, lang } = useLang();
-  const [done, setDone] = useState<{ status: string; offer?: string } | null>(null);
+  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult } | null>(null);
   const a = r.assessment;
   const [tone, icon] = TONE[a.verdict];
   const name = (lang === 'hi' ? r.registration?.name_hi : r.registration?.name) ?? r.request.client_metadata?.client_name ?? r.request.client_id;
   const headline = C.explainVerdict(a, lang, name);
   const reasons = a.findings.map((f) => C.explainFinding(f, lang));
+  const ob = r.onBehalf;
+  const cosign = ob?.bundle.chain.map((j) => C.decodeMandate(j)).find((m) => m.caveats.cosign)?.caveats.cosign;
+  const needPresence = !!ob && !!r.request.purpose.presence_required;
+  // Raksha asks: co-signatures from family, or the principal's own proof of life
+  const [askId, setAskId] = useState<{ cosign?: string; presence?: string }>({});
+  const [answers, setAnswers] = useState<{ cosign: string[]; presence: string[] }>({ cosign: [], presence: [] });
+  useEffect(() => {
+    if (!askId.cosign && !askId.presence) return;
+    const tick = async () => {
+      const c = askId.cosign ? (await ops.askStatus(askId.cosign)).answers : [];
+      const p = askId.presence ? (await ops.askStatus(askId.presence)).answers : [];
+      setAnswers({ cosign: c, presence: p });
+    };
+    tick(); const id = setInterval(tick, 2000);
+    return () => clearInterval(id);
+  }, [askId.cosign, askId.presence]);
+  const cosignReady = !cosign || answers.cosign.length >= cosign.threshold - (cosign.signers.includes(w.did) ? 1 : 0);
+  const presenceReady = !needPresence || answers.presence.length > 0;
+  const pairwise = !ob && r.held.find((h) => a.plan.some((p) => p.credentialId === h.id))?.pairwise;
   useEffect(() => { speak([headline, ...reasons].join(' '), lang); return () => speechSynthesis?.cancel(); }, [headline]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
@@ -175,18 +197,42 @@ function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onCl
           <span className={`grid size-10 shrink-0 place-items-center rounded-full bg-${tone} text-white`} aria-hidden>{icon}</span>{headline}
         </h2>
         <p className="mt-3 rounded-xl bg-[#f7f6fa] p-3"><span className="font-semibold">{name}</span> — {lang === 'hi' ? r.request.purpose?.text_hi : r.request.purpose?.text_en}</p>
+        {ob && <p className="mt-3 rounded-xl bg-violet-soft p-3" data-testid="on-behalf">{t(`You are acting for ${ob.bundle.principalName} under "${ob.mandate.label}".`, `आप ${ob.bundle.principalName} की ओर से "${ob.mandate.label}" के तहत काम कर रहे हैं।`)}</p>}
+        {pairwise && <p className="mt-3 rounded-xl bg-teal-soft p-3 text-sm text-teal">{t('Private copy: this verifier gets its own copy of your card, with a different key and ID. It cannot be matched with what other offices saw.', 'निजी प्रति: इस संस्था को आपके कार्ड की अलग प्रति मिलती है — अलग कुंजी और आईडी। इसे दूसरे कार्यालयों से मिलाया नहीं जा सकता।')}</p>}
         {reasons.length > 0 && <ul className="mt-3 space-y-2">{reasons.map((x, i) => <li key={i} className={`rounded-xl bg-${tone}-soft p-3`}>{x}</li>)}</ul>}
         {a.canShare && !done && (
           <div className="mt-4">
             <p className="font-semibold">{t('Only this will be shared:', 'केवल यह साझा होगा:')}</p>
             <ul className="mt-2 flex flex-wrap gap-2">{a.plan.flatMap((p) => p.claims.map((cl) => <li key={p.vct + cl} className="chip bg-teal-soft text-teal">{C.claimLabel(p.vct, cl, lang)}</li>))}</ul>
-            <p className="mt-2 text-sm text-[#6b6780]">{t('Everything else on your card stays hidden — not even a hash of it is revealed.', 'आपके कार्ड की बाकी जानकारी छिपी रहती है।')}</p>
+            <p className="mt-2 text-sm text-[#6b6780]">{t('Everything else on the card stays hidden — not even a hash of it is revealed.', 'कार्ड की बाकी जानकारी छिपी रहती है।')}</p>
           </div>
         )}
-        {done && <p className="mt-4 rounded-xl bg-teal-soft p-3 font-semibold text-teal" role="status">{done.status === 'verified' ? t('Shared and verified. A signed consent receipt is in your history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।') : t('The verifier rejected it.', 'सत्यापनकर्ता ने अस्वीकार किया।')}{done.offer ? t(' Your Ayushman card has been issued.', ' आपका आयुष्मान कार्ड जारी हो गया।') : ''}</p>}
+        {a.canShare && !done && cosign && (
+          <div className="mt-4 rounded-xl border-2 border-haldi bg-haldi-soft p-3" data-testid="cosign-box">
+            <p className="font-semibold">{t(`Raksha: this needs ${cosign.threshold} of ${cosign.signers.length} family members to approve.`, `रक्षा: इसके लिए परिवार के ${cosign.signers.length} में से ${cosign.threshold} सदस्यों की स्वीकृति चाहिए।`)}</p>
+            {!askId.cosign
+              ? <button className="btn-primary mt-2 w-full" onClick={() => run('…', async () => { const q = await ops.ask(w, 'cosign', r); setAskId((x) => ({ ...x, cosign: q.id })); })}>{t('Ask family to co-sign', 'परिवार से सह-स्वीकृति माँगें')}</button>
+              : <p className="mt-1" role="status">{cosignReady ? t('✓ Approved by family.', '✓ परिवार ने स्वीकृति दी।') : t('Waiting for approval… (they have been notified)', 'स्वीकृति की प्रतीक्षा… (उन्हें सूचना भेजी गई)')}</p>}
+          </div>
+        )}
+        {a.canShare && !done && needPresence && (
+          <div className="mt-4 rounded-xl border-2 border-haldi bg-haldi-soft p-3" data-testid="presence-box">
+            <p className="font-semibold">{t(`Raksha: ${ob!.bundle.principalName} must confirm in person (proof of life). You can submit, but you cannot stand in for her.`, `रक्षा: ${ob!.bundle.principalName} को स्वयं पुष्टि करनी होगी (जीवन प्रमाण)। आप जमा कर सकते हैं, पर उनकी जगह नहीं ले सकते।`)}</p>
+            {!askId.presence
+              ? <button className="btn-primary mt-2 w-full" onClick={() => run('…', async () => { const q = await ops.ask(w, 'presence', r); setAskId((x) => ({ ...x, presence: q.id })); })}>{t(`Ask ${ob!.bundle.principalName} to confirm`, `${ob!.bundle.principalName} से पुष्टि माँगें`)}</button>
+              : <p className="mt-1" role="status">{presenceReady ? t('✓ She confirmed on her phone.', '✓ उन्होंने अपने फ़ोन पर पुष्टि की।') : t('Waiting for her to confirm on her phone…', 'उनके फ़ोन पर पुष्टि की प्रतीक्षा…')}</p>}
+          </div>
+        )}
+        {done && (
+          <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
+            {done.status === 'verified' ? t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।') : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
+            {done.offer ? t(' Your Ayushman card has been issued.', ' आपका आयुष्मान कार्ड जारी हो गया।') : ''}
+          </p>
+        )}
         <div className="mt-5 flex gap-2">
           <button className="btn-ghost" onClick={() => speak([headline, ...reasons].join(' '), lang)} aria-label={t('Read aloud', 'सुनें')}>🔊 {t('Listen', 'सुनें')}</button>
-          {a.canShare && !done && <button className="btn-primary flex-1" onClick={() => run(t('Sharing…', 'साझा कर रहे हैं…'), async () => setDone(await ops.share(w, r)))}>{t('Share these', 'साझा करें')}</button>}
+          {a.canShare && !done && <button className="btn-primary flex-1" disabled={!cosignReady || !presenceReady}
+            onClick={() => run(t('Sharing…', 'साझा कर रहे हैं…'), async () => setDone(await ops.share(w, r, { approvals: answers.cosign, presence: answers.presence[0] })))}>{t('Share these', 'साझा करें')}</button>}
           <button className={a.verdict === 'danger' ? 'btn-danger flex-1' : 'btn-ghost flex-1'} onClick={onClose}>{done ? t('Close', 'बंद करें') : a.verdict === 'danger' ? t('Block and close', 'ब्लॉक करें') : t('Decline', 'मना करें')}</button>
         </div>
       </div>
@@ -194,34 +240,70 @@ function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onCl
   );
 }
 
-function Inbox({ w }: { w: W }) {
+function FaceCheck({ onDone, label }: { onDone: () => Promise<void>; label: string }) {
+  const { t } = useLang();
+  const [phase, setPhase] = useState<'idle' | 'scan' | 'done'>('idle');
+  if (phase === 'done') return <span className="chip bg-teal text-white">✓ {t('Confirmed', 'पुष्टि हुई')}</span>;
+  return (
+    <button className="btn-primary mt-2" disabled={phase === 'scan'} onClick={async () => {
+      setPhase('scan');
+      await new Promise((res) => setTimeout(res, 1200)); // simulated face liveness (UIDAI FaceRD in production)
+      await onDone(); setPhase('done');
+    }}>{phase === 'scan' ? t('Checking face…', 'चेहरा जाँच रहे हैं…') : label}</button>
+  );
+}
+
+function Inbox({ w, run }: { w: W; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
   const { t, lang } = useLang();
   const [items, setItems] = useState<Awaited<ReturnType<typeof ops.inbox>>>([]);
+  const [handled, setHandled] = useState<string[]>(() => JSON.parse(localStorage.getItem(`handled:${w.profile}`) ?? '[]'));
+  const mark = (id: string) => { const n = [...handled, id]; setHandled(n); localStorage.setItem(`handled:${w.profile}`, JSON.stringify(n)); };
   useEffect(() => {
     let live = true;
     const tick = () => ops.inbox(w).then((x) => live && setItems(x)).catch(() => {});
-    tick(); const id = setInterval(tick, 3000);
+    tick(); const id = setInterval(tick, 2500);
     return () => { live = false; clearInterval(id); };
   }, [w.did]); // eslint-disable-line react-hooks/exhaustive-deps
+  const vname = (d: Record<string, any>) => (lang === 'hi' ? d.verifier_hi : d.verifier) ?? d.verifier;
+  const toneOf = (k: string) => (k === 'mandate.revoked' || k.endsWith('declined') ? 'bg-sindoor-soft' : k.endsWith('requested') ? 'bg-haldi-soft' : k === 'mandate.activated' ? 'bg-violet-soft' : 'bg-teal-soft');
   return (
     <section className="card md:col-span-2" aria-live="polite">
       <h2 className="text-lg font-bold">{t('Notifications', 'सूचनाएँ')}</h2>
       {items.length === 0 && <p className="text-[#6b6780]">{t('Nothing yet. You are told every time someone uses a permission you gave.', 'अभी कुछ नहीं। आपकी दी अनुमति के हर उपयोग पर आपको बताया जाएगा।')}</p>}
       <ul className="mt-2 space-y-2">
-        {[...items].reverse().map((m, i) => (
-          <li key={i} className={`rounded-xl p-3 ${m.kind === 'mandate.revoked' ? 'bg-sindoor-soft' : 'bg-teal-soft'}`}>
-            {m.kind === 'mandate.used'
-              ? <>{t(`${m.data.delegate} used your permission at`, `${m.data.delegate} ने आपकी अनुमति का उपयोग किया —`)} <b>{lang === 'hi' ? m.data.verifier_hi : m.data.verifier}</b>{m.data.outcome?.booking && <> · {m.data.outcome.booking}</>}. <span className="text-sm">{t('Signed receipt attached.', 'हस्ताक्षरित रसीद संलग्न।')}</span></>
-              : <>{t(`Permission "${m.data.label}" was revoked by the ${m.data.by}.`, `अनुमति "${m.data.label}" रद्द कर दी गई।`)}</>}
-            <span className="block text-xs text-[#6b6780]">{new Date(m.ts).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN')}</span>
-          </li>
-        ))}
+        {[...items].reverse().map((m, i) => {
+          const d = m.data;
+          const open = d.ask && !handled.includes(d.ask);
+          return (
+            <li key={i} className={`rounded-xl p-3 ${toneOf(m.kind)}`} data-kind={m.kind}>
+              {m.kind === 'mandate.used' && <>{t(`${d.delegate} used your permission at`, `${d.delegate} ने आपकी अनुमति का उपयोग किया —`)} <b>{vname(d)}</b>{d.outcome?.booking && <> · {d.outcome.booking}</>}. <span className="text-sm">{t('Signed receipt attached.', 'हस्ताक्षरित रसीद संलग्न।')}</span></>}
+              {m.kind === 'mandate.revoked' && <>{t(`Permission "${d.label}" was revoked by the ${d.by}.`, `अनुमति "${d.label}" रद्द कर दी गई।`)}</>}
+              {m.kind === 'mandate.activated' && <>{t(`"${d.label}" is now ACTIVE — ${d.by}: ${d.basis}`, `"${d.label}" अब सक्रिय है — ${d.by}: ${d.basis}`)}</>}
+              {m.kind === 'cosign.requested' && (<>
+                <b>{t(`${d.from} wants to use "${d.label}" at ${vname(d)}`, `${d.from} "${d.label}" का उपयोग ${vname(d)} पर करना चाहते हैं`)}</b>
+                <span className="block">{lang === 'hi' ? d.purpose?.text_hi : d.purpose?.text_en}</span>
+                {open && <div className="mt-2 flex gap-2">
+                  <button className="btn-primary" onClick={() => run(t('Signing approval…', 'स्वीकृति…'), async () => { await ops.approveCosign(w, d); mark(d.ask); })}>{t('Approve this one time', 'केवल इस बार स्वीकृति दें')}</button>
+                  <button className="btn-ghost" onClick={() => run('…', async () => { await ops.declineAsk(w, d.ask); mark(d.ask); })}>{t('Decline', 'मना करें')}</button>
+                </div>}
+              </>)}
+              {m.kind === 'presence.requested' && (<>
+                <b>{t(`${d.from} is submitting your ${d.purpose?.text_en ?? 'certificate'} at ${vname(d)}.`, `${d.from} ${vname(d)} पर आपका ${d.purpose?.text_hi ?? 'प्रमाण'} जमा कर रहे हैं।`)}</b>
+                <span className="block">{t('Only you can confirm you are alive and agree. Look at the camera.', 'केवल आप पुष्टि कर सकती हैं कि आप जीवित हैं और सहमत हैं। कैमरे की ओर देखें।')}</span>
+                {open && <FaceCheck label={t("It's me — confirm", 'मैं ही हूँ — पुष्टि करें')} onDone={async () => { await run('…', async () => { await ops.confirmPresence(w, d); mark(d.ask); }); }} />}
+              </>)}
+              {m.kind === 'cosign.declined' && <>{t(`A family member declined a co-sign request for "${d.label ?? ''}". If you did not expect this, revoke the permission.`, `परिवार के एक सदस्य ने "${d.label ?? ''}" की सह-स्वीकृति से मना किया। अगर आपको यह अपेक्षित नहीं था, तो अनुमति रद्द करें।`)}</>}
+              {m.kind.endsWith('.answered') && <>{t('Your request was answered.', 'आपके अनुरोध का उत्तर मिला।')}</>}
+              <span className="block text-xs text-[#6b6780]">{new Date(m.ts).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN')}</span>
+            </li>
+          );
+        })}
       </ul>
     </section>
   );
 }
 
-export function MandateCard({ m, from, to, status, children }: { m: C.MandatePayload; from: string; to: string; status?: { revoked: boolean; uses: number; max_uses: number } | null; children?: React.ReactNode }) {
+export function MandateCard({ m, from, to, status, children }: { m: C.MandatePayload; from: string; to: string; status?: { revoked: boolean; uses: number; max_uses: number; dormant?: boolean } | null; children?: React.ReactNode }) {
   const { t, lang } = useLang();
   const revoked = status?.revoked;
   const tpl = m.template && ops.TEMPLATES[m.template as ops.TemplateId];
@@ -240,6 +322,12 @@ export function MandateCard({ m, from, to, status, children }: { m: C.MandatePay
             {' · '}{status ? `${status.uses}/${status.max_uses} ${t('uses', 'उपयोग')}` : `${m.caveats.max_uses} ${t('uses', 'उपयोग')}`}
             {' · '}{m.caveats.can_redelegate ? t('may pass on (narrower only)', 'आगे दे सकते हैं (सीमित)') : t('cannot pass on', 'आगे नहीं दे सकते')}
           </p>
+          {(m.caveats.cosign || m.caveats.activation) && (
+            <p className="mt-2 flex flex-wrap gap-1.5">
+              {m.caveats.cosign && <span className="chip bg-haldi-soft">{t(`Raksha: ${m.caveats.cosign.threshold} of ${m.caveats.cosign.signers.length} family must approve each use`, `रक्षा: हर उपयोग पर परिवार के ${m.caveats.cosign.signers.length} में से ${m.caveats.cosign.threshold} की स्वीकृति`)}</span>}
+              {m.caveats.activation && <span className={`chip ${status?.dormant === false ? 'bg-violet text-white' : 'bg-haldi-soft'}`} data-testid="dormancy">{status?.dormant === false ? t('Raksha: ACTIVE (incapacity confirmed)', 'रक्षा: सक्रिय (अक्षमता की पुष्टि)') : t('Raksha: sleeping — wakes only on a medical board certificate or 30 days without check-in', 'रक्षा: निष्क्रिय — केवल मेडिकल बोर्ड प्रमाण या 30 दिन तक हलचल न होने पर सक्रिय')}</span>}
+            </p>
+          )}
           <p className="mt-1 font-mono text-xs text-[#6b6780]" title={m.jti}>#{m.jti.slice(-12)}</p>
         </div>
         <div className={`seal stamp-in ${revoked ? 'text-sindoor' : 'text-violet'}`} aria-label={revoked ? 'revoked' : 'active'}>
@@ -297,12 +385,13 @@ function Permissions({ w, profile, run, busy }: { w: W; profile: string; run: (l
           </fieldset>
           <div className="mt-3 grid gap-3 sm:grid-cols-3">
             <label>{t('Times it can be used', 'कितनी बार')}<input type="number" min={1} max={10} value={uses} onChange={(e) => setUses(+e.target.value)} className="w-full rounded-xl border border-line px-3" /></label>
-            <label>{t('Valid for (days)', 'कितने दिन')}<input type="number" min={1} max={90} value={days} onChange={(e) => setDays(+e.target.value)} className="w-full rounded-xl border border-line px-3" /></label>
+            <label>{t('Valid for (days)', 'कितने दिन')}<input type="number" min={1} max={365} value={days} onChange={(e) => setDays(+e.target.value)} className="w-full rounded-xl border border-line px-3" /></label>
             <label className="flex items-center gap-2 pt-6"><input type="checkbox" className="size-5 min-h-0" checked={agentOk} onChange={(e) => setAgentOk(e.target.checked)} />{t('Ravi may use an AI helper', 'रवि AI सहायक का उपयोग कर सकते हैं')}</label>
           </div>
           <button className="btn-primary mt-4 w-full" disabled={busy || !son || !hasAadhaar}
             onClick={() => run(t('Signing permission letter…', 'अनुमति पत्र पर हस्ताक्षर…'), async () => {
-              const r = await ops.grant(w, { ...son!, kind: 'human' }, tpl, { max_uses: uses, can_redelegate: agentOk, max_depth: 2, allow_agents: agentOk }, days);
+              const daughter = contact('meena');
+              const r = await ops.grant(w, { ...son!, kind: 'human' }, tpl, { max_uses: uses, can_redelegate: agentOk, max_depth: 2, allow_agents: agentOk }, days, daughter ? [daughter.did] : []);
               setLink(r.link ?? '');
             })}>
             {t('Sign & send to Ravi', 'हस्ताक्षर करें और रवि को भेजें')}

@@ -385,7 +385,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     const m = mandates.get(c.req.param('jti'));
     if (!m) return c.json({ error: 'status.unknown' }, 404);
     const chain = chainOf(m.payload.jti);
-    return c.json({ jti: m.payload.jti, revoked: chain.some((x) => x.revoked), uses: m.uses, max_uses: m.payload.caveats.max_uses, exp: m.payload.exp });
+    return c.json({ jti: m.payload.jti, revoked: chain.some((x) => x.revoked), uses: m.uses, max_uses: m.payload.caveats.max_uses, exp: m.payload.exp, dormant: chain.map(isDormant).some((d) => d === true) ? true : chain.some((x) => x.payload.caveats.activation) ? false : undefined });
   });
   app.get('/api/status/log', async (c) => c.json({ ...(await treeHead()), events: logEvents.slice(-50).reverse() }));
 

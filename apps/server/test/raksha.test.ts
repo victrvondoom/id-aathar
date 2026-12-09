@@ -38,7 +38,7 @@ describe('Raksha end-to-end', async () => {
   async function session(ovse: string, purpose: string, claims: string[]) {
     const s = (await call(`/api/ovse/${ovse}/requests`, { purpose, claimSets: [claims] })).json;
     const jwt = (await Promise.resolve(app.request(s.request_uri)).then((r) => r.text()));
-    return { id: s.id as string, request: C.peekJwt<C.RequestObject>(jwt, 'req').payload, claims };
+    return { id: s.id as string, request: (C.peekJwt(jwt, 'req').payload as unknown as C.RequestObject), claims };
   }
   const asDelegate = async (s: Awaited<ReturnType<typeof session>>, m: { jwt: string }, extra: { approvals?: string[]; presence?: string } = {}) => {
     const sd = await C.selectDisclosures(aadhaar, s.claims);
@@ -123,7 +123,7 @@ describe('Raksha: incapacity switch', async () => {
   }
   async function tryUse(m: { jwt: string }) {
     const s = (await call('/api/ovse/ovse:aravali-kisan-bank/requests', { purpose: 'banking.document_collection', claimSets: [['ResidentName', 'ResidentImage', 'MaskedUID']] })).json;
-    const request = C.peekJwt<C.RequestObject>(await Promise.resolve(app.request(s.request_uri)).then((r) => r.text()), 'req').payload;
+    const request = (C.peekJwt(await Promise.resolve(app.request(s.request_uri)).then((r) => r.text()), 'req').payload as unknown as C.RequestObject);
     const vp = await C.buildVpToken({ request, key: ravi.privateKey, now: clock, chain: [m.jwt], selections: [{ queryId: 'aadhaar', sdJwt: aadhaar, claims: ['ResidentName', 'ResidentImage', 'MaskedUID'] }] });
     return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp })).json;
   }
