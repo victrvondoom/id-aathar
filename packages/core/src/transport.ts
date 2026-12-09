@@ -65,3 +65,10 @@ export async function verifyIssuanceProof(proof: string, issuer: string, nonce: 
   if (!(age <= 300 && age >= -60)) throw new ProtocolError('proof.stale');
   return jwk;
 }
+
+export const REVOCATION_TYP = 'mandate-revocation+jwt';
+/** Signed by the grantor (or any ancestor) to revoke a mandate; the registry cascades it to descendants. */
+export async function createRevocation(args: { key: CryptoKey; jwk: JWK; mandate: string; now: Date }): Promise<string> {
+  const iat = epochSeconds(args.now);
+  return signJwt({ iss: didFromJwk(args.jwk), mandate: args.mandate, iat, exp: iat + 300, jti: randomId(8) }, { key: args.key, typ: REVOCATION_TYP });
+}
