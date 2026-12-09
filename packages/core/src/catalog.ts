@@ -82,6 +82,8 @@ export const PURPOSES: Record<string, PurposeInfo> = {
   'education.parental_consent': { en: "Parent's consent for a child's app", hi: 'बच्चे के ऐप के लिए माता-पिता की सहमति' },
   'issuance.pmjay_enrolment': { en: 'Get Ayushman Vay Vandana card', hi: 'आयुष्मान वय वंदना कार्ड पाना' },
   'kyc.update': { en: 'KYC update', hi: 'केवाईसी अपडेट' },
+  'banking.high_value_withdrawal': { en: 'Withdraw a large amount from the bank', hi: 'बैंक से बड़ी रकम निकालना' },
+  'pds.ration_collection': { en: 'Collect monthly ration (PDS nominee)', hi: 'मासिक राशन लेना (PDS नामांकित)' },
 };
 
 export const VERIFIER_CATEGORIES: Record<string, PurposeInfo> = {
@@ -90,6 +92,9 @@ export const VERIFIER_CATEGORIES: Record<string, PurposeInfo> = {
   bank: { en: 'Banks', hi: 'बैंक' },
   edtech: { en: 'Learning apps', hi: 'शिक्षा ऐप' },
   issuer: { en: 'Government issuers', hi: 'सरकारी जारीकर्ता' },
+  pension: { en: 'Pension offices', hi: 'पेंशन कार्यालय' },
+  fps: { en: 'Ration shops (fair price shops)', hi: 'राशन की दुकानें' },
+  medical_board: { en: 'District medical boards', hi: 'ज़िला मेडिकल बोर्ड' },
 };
 
 export const STATES: Record<string, PurposeInfo> = {

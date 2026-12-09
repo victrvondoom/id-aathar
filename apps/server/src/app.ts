@@ -13,13 +13,17 @@ type Session = {
   id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
   result?: C.VerificationResult; receipt?: string; offer?: string; createdAt: number; meta?: Record<string, string>;
 };
-type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; token?: string; nonce?: string; used?: boolean };
-type MandateRec = { jwt: string; payload: C.MandatePayload; revoked: boolean; revokedBy?: string; uses: number; consumed: Set<string> };
+type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean };
+type MandateRec = { jwt: string; payload: C.MandatePayload; revoked: boolean; revokedBy?: string; uses: number; consumed: Set<string>; registeredAt: number; activation?: { by: string; basis: string; at: string } };
+type Ask = { id: string; kind: 'cosign' | 'presence'; rid: string; mandate?: string; to: string[]; from: string; answers: Record<string, string>; createdAt: number };
 
 const PURPOSE_TEXT: Record<string, [string, string]> = {
   'healthcare.appointment': ['Book a cataract consultation (Ayushman Vay Vandana)', 'मोतियाबिंद जाँच अपॉइंटमेंट (आयुष्मान वय वंदना)'],
   'banking.document_collection': ['Hand over pension passbook to an authorised person', 'पेंशन पासबुक अधिकृत व्यक्ति को सौंपना'],
   'issuance.pmjay_enrolment': ['Check eligibility for Ayushman Vay Vandana card (70+)', 'आयुष्मान वय वंदना कार्ड (70+) की पात्रता जाँच'],
+  'banking.high_value_withdrawal': ['Withdraw ₹80,000 from savings (needs family co-sign)', 'बचत खाते से ₹80,000 निकालना (परिवार की सह-स्वीकृति ज़रूरी)'],
+  'pension.life_certificate': ['Annual life certificate (Jeevan Pramaan) for pension', 'पेंशन के लिए वार्षिक जीवन प्रमाण पत्र'],
+  'pds.ration_collection': ['December ration: 35 kg rice/wheat (AAY)', 'दिसंबर का राशन: 35 किलो चावल/गेहूँ (AAY)'],
 };
 
 export async function createApp(opts: { dataDir: string; now?: () => Date }) {
@@ -34,7 +38,9 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   const logLeaves: Uint8Array[] = [];
   const logEvents: Array<{ index: number; type: string; jti: string; ts: string }> = [];
   const agentState: { bundles: C.MandateBundle[]; tasks: unknown[] } = { bundles: [], tasks: [] };
-  const issued = new Map<number, boolean>(); // Aadhaar VC status (true = active)
+  const issued = new Map<number, { active: boolean; residentId?: string }>(); // credential status by random index
+  const lastSeen = new Map<string, number>(); // principal DID → last check-in (incapacity switch)
+  const asks = new Map<string, Ask>();
 
   // ---------------------------------------------------------------- trust registry
   const A = C.VCT.AADHAAR, P = C.VCT.PMJAY;
@@ -48,7 +54,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     {
       id: 'ovse:aravali-kisan-bank', name: 'Aravali Kisan Bank, Jhunjhunu (demo)', name_hi: 'अरावली किसान बैंक, झुंझुनू (डेमो)',
       categories: ['bank'], state: 'RJ', district: 'Jhunjhunu', status: 'active',
-      purposes: { 'banking.document_collection': { [A]: ['ResidentName', 'ResidentImage', 'MaskedUID'] } },
+      purposes: { 'banking.document_collection': { [A]: ['ResidentName', 'ResidentImage', 'MaskedUID'] }, 'banking.high_value_withdrawal': { [A]: ['ResidentName', 'MaskedUID'] } },
       retention_days: 365, grievance: 'nodal@aravali.example', jwk: keys.ovse.bank.publicJwk,
     },
     {
@@ -57,8 +63,27 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
       purposes: { 'issuance.pmjay_enrolment': { [A]: ['ResidentName', 'AgeAbove75', 'Dob', 'State'] } },
       retention_days: 30, grievance: 'support@nha.example', jwk: keys.ovse.nha.publicJwk,
     },
+    {
+      id: 'ovse:rj-pension-office', name: 'District Pension Office, Jhunjhunu (demo)', name_hi: 'ज़िला पेंशन कार्यालय, झुंझुनू (डेमो)',
+      categories: ['pension'], state: 'RJ', district: 'Jhunjhunu', status: 'active',
+      purposes: { 'pension.life_certificate': { [A]: ['ResidentName', 'MaskedUID'] } },
+      retention_days: 400, grievance: 'pension-grievance@rj.example', jwk: keys.ovse.pension.publicJwk,
+    },
+    {
+      id: 'ovse:fps-jhunjhunu-112', name: 'Fair Price Shop #112, Jhunjhunu (demo)', name_hi: 'उचित मूल्य दुकान #112, झुंझुनू (डेमो)',
+      categories: ['fps'], state: 'RJ', district: 'Jhunjhunu', status: 'active',
+      purposes: { 'pds.ration_collection': { [A]: ['ResidentName', 'MaskedUID'] } },
+      retention_days: 90, grievance: 'dso-jhunjhunu@rj.example', jwk: keys.ovse.fps.publicJwk,
+    },
+    {
+      id: 'ovse:jhunjhunu-medical-board', name: 'District Medical Board, Jhunjhunu (demo)', name_hi: 'ज़िला मेडिकल बोर्ड, झुंझुनू (डेमो)',
+      categories: ['medical_board'], state: 'RJ', district: 'Jhunjhunu', status: 'active',
+      purposes: {}, retention_days: 3650, grievance: 'cmho-jhunjhunu@rj.example', jwk: keys.ovse.board.publicJwk,
+    },
   ];
-  const ovseKey = { 'ovse:drishti-eye-hospital': keys.ovse.hospital, 'ovse:aravali-kisan-bank': keys.ovse.bank, 'ovse:nha-enrolment': keys.ovse.nha } as Record<string, C.SigningKey>;
+  /** Purposes where the holder must personally sign even when a nominee submits (proof of life). */
+  const PRESENCE_PURPOSES = new Set(['pension.life_certificate']);
+  const ovseKey = { 'ovse:drishti-eye-hospital': keys.ovse.hospital, 'ovse:aravali-kisan-bank': keys.ovse.bank, 'ovse:nha-enrolment': keys.ovse.nha, 'ovse:rj-pension-office': keys.ovse.pension, 'ovse:fps-jhunjhunu-112': keys.ovse.fps, 'ovse:jhunjhunu-medical-board': keys.ovse.board } as Record<string, C.SigningKey>;
   const agentDid = C.didFromJwk(keys.agent.publicJwk);
   const registry: C.RegistrySnapshot = {
     issuers: [
@@ -100,18 +125,31 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     return out;
   }
 
+  /** Incapacity switch: dormant until a medical board attests, or the principal misses check-ins. */
+  function isDormant(m: MandateRec): boolean | undefined {
+    const rule = m.payload.caveats.activation;
+    if (!rule) return undefined;
+    if (m.activation) return false;
+    if (rule.inactivity_days) {
+      const principal = chainOf(m.payload.jti)[0]!.payload.iss;
+      const since = Math.max(lastSeen.get(principal) ?? 0, m.registeredAt);
+      if (now().getTime() - since > rule.inactivity_days * 86400_000) return false;
+    }
+    return true;
+  }
+
   const env = (): C.VerifyEnv => ({
     now: now(),
     resolveIssuerJwk: issuerJwk,
     issuerAccreditedFor: async (iss, vct) => !!registry.issuers.find((i) => i.id === iss && i.vcts.includes(vct)),
     credentialActive: async (status) => {
       const idx = Number((status as { idx?: number })?.idx);
-      return Number.isNaN(idx) || issued.get(idx) !== false;
+      return Number.isNaN(idx) || issued.get(idx)?.active !== false;
     },
     mandateState: async (jti) => {
       const m = mandates.get(jti);
       if (!m) return { registered: false, revoked: false, uses: 0, maxUses: 0 };
-      return { registered: true, revoked: m.revoked, revokedBy: m.revokedBy, uses: m.uses, maxUses: m.payload.caveats.max_uses };
+      return { registered: true, revoked: m.revoked, revokedBy: m.revokedBy, uses: m.uses, maxUses: m.payload.caveats.max_uses, dormant: isDormant(m) };
     },
     agentRegistration: async (did) => {
       const a = registry.agents.find((x) => x.did === did && x.status === 'active');
@@ -131,7 +169,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     const { jwt, request } = await C.createRequestObject({
       key: key.privateKey, kid: key.kid, clientId: reg.id, clientName: reg.name, category: reg.categories, state: reg.state,
       responseUri: `${base}/api/ovse/requests/${id}/response`, dcql: { credentials },
-      purpose: { code: purposeCode, text_en: en, text_hi: hi }, now: now(),
+      purpose: { code: purposeCode, text_en: en, text_hi: hi, ...(PRESENCE_PURPOSES.has(purposeCode) ? { presence_required: true } : {}) }, now: now(),
     });
     sessions.set(id, { id, ovse: ovseId, jwt, request, status: 'pending', createdAt: Date.now(), meta });
     return { id, request_uri: `${base}/api/ovse/requests/${id}/object`, link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(`${base}/api/ovse/requests/${id}/object`)}` };
@@ -227,7 +265,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     const r = RESIDENTS.find((x) => x.id === residentId);
     if (!r) throw new C.ProtocolError('issuer.resident_unknown', 'Unknown demo resident');
     const code = C.randomId(12);
-    offers.set(code, { code, issuer: 'uidai', claims: r.claims(now()) });
+    offers.set(code, { code, issuer: 'uidai', claims: r.claims(now()), residentId: r.id });
     return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
   });
   app.post('/api/issuers/token', async (c) => {
@@ -243,18 +281,31 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     const o = tokens.get(token);
     if (!o) throw new C.ProtocolError('issuer.token_invalid');
     tokens.delete(token);
-    const { proofs } = await body(c, z.object({ proofs: z.object({ jwt: z.array(z.string().max(4000)).length(1) }) }));
+    // Batch issuance (OID4VCI `proofs`): one copy per holder key, each with its own id, status index and salts,
+    // so the wallet can show a different copy to every verifier (unlinkable, like stealth addresses).
+    const { proofs } = await body(c, z.object({ proofs: z.object({ jwt: z.array(z.string().max(4000)).min(1).max(6) }) }));
     const iss = o.issuer === 'uidai' ? C.SIM_ISSUERS.UIDAI : C.SIM_ISSUERS.NHA;
-    const holderJwk = await C.verifyIssuanceProof(proofs.jwt[0]!, iss, o.nonce!, now());
     const k = o.issuer === 'uidai' ? keys.uidai : keys.nha;
-    const idx = issued.size;
-    issued.set(idx, true);
-    const { token: credential } = await C.issueSdJwt({
-      key: k.privateKey, kid: k.kid,
-      payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } },
-      sdClaims: o.claims, now: now(), ttlSeconds: 365 * 86400,
-    });
-    return c.json({ credentials: [{ credential }] });
+    const holderKeys: C.JWK[] = [];
+    for (const p of proofs.jwt) {
+      const jwk = await C.verifyIssuanceProof(p, iss, o.nonce!, now());
+      const tp = await C.thumbprint(jwk);
+      if (await Promise.all(holderKeys.map(C.thumbprint)).then((t) => t.includes(tp))) throw new C.ProtocolError('issuer.duplicate_key', 'Each copy needs its own key');
+      holderKeys.push(jwk);
+    }
+    const credentials = [];
+    for (const holderJwk of holderKeys) {
+      let idx: number;
+      do idx = crypto.getRandomValues(new Uint32Array(1))[0]!; while (issued.has(idx));
+      issued.set(idx, { active: true, residentId: o.residentId });
+      const { token: credential } = await C.issueSdJwt({
+        key: k.privateKey, kid: k.kid,
+        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } },
+        sdClaims: o.claims, now: now(), ttlSeconds: 365 * 86400,
+      });
+      credentials.push({ credential });
+    }
+    return c.json({ credentials });
   });
 
   // OVSE verifier backends
@@ -311,7 +362,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     if (registry.agents.some((a) => a.did === payload.sub) && payload.delegate.kind !== 'ai_agent') {
       throw new C.ProtocolError('status.agent_mislabelled', 'This delegate is a registered AI agent');
     }
-    mandates.set(payload.jti, { jwt, payload, revoked: false, uses: 0, consumed: new Set() });
+    mandates.set(payload.jti, { jwt, payload, revoked: false, uses: 0, consumed: new Set(), registeredAt: now().getTime() });
     const index = await log('mandate.registered', payload.jti);
     const leaves = logLeaves.slice();
     return c.json({ jti: payload.jti, log_index: index, inclusion_proof: await C.inclusionProof(index, leaves), leaf: C.b64u.encode(leaves[index]!), ...(await treeHead()) });
@@ -352,6 +403,116 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   app.get('/api/inbox', async (c) => {
     const did = await didAuth(c.req.query('auth') ?? '', 'pratinidhi:inbox');
     return c.json(inbox.get(did) ?? []);
+  });
+
+  // ---------------------------------------------------------------- Raksha
+  // Principal check-in (resets the inactivity clock of incapacity mandates)
+  app.post('/api/status/heartbeat', async (c) => {
+    const { auth } = await body(c, z.object({ auth: z.string().max(4000) }));
+    const did = await didAuth(auth, 'pratinidhi:heartbeat');
+    lastSeen.set(did, now().getTime());
+    return c.json({ ok: true, at: now().toISOString() });
+  });
+  async function activate(jti: string, attestation: string) {
+    const m = mandates.get(jti);
+    if (!m) throw new C.ProtocolError('status.unknown');
+    const rule = m.payload.caveats.activation;
+    if (!rule) throw new C.ProtocolError('status.not_dormant', 'This mandate has no incapacity switch');
+    const att = await C.verifyIncapacityAttestation(attestation, async (iss) => ovses.find((o) => o.id === iss && o.status === 'active' && o.categories.some((cat) => rule.attester_categories.includes(cat)))?.jwk ?? null, now());
+    const principal = chainOf(jti)[0]!.payload.iss;
+    if (att.sub !== principal || att.mandate !== jti) throw new C.ProtocolError('incapacity.mismatch', 'Attestation is for another person or mandate');
+    m.activation = { by: att.iss, basis: att.basis, at: now().toISOString() };
+    await log('mandate.activated', jti);
+    notify(principal, 'mandate.activated', { label: m.payload.label, by: ovses.find((o) => o.id === att.iss)?.name, basis: att.basis });
+    notify(m.payload.sub, 'mandate.activated', { label: m.payload.label, by: ovses.find((o) => o.id === att.iss)?.name, basis: att.basis });
+    return m;
+  }
+  app.post('/api/status/mandates/:jti/activate', async (c) => {
+    const { attestation } = await body(c, z.object({ attestation: z.string().max(4000) }));
+    const m = await activate(c.req.param('jti'), attestation);
+    return c.json({ activated: m.payload.jti, ...m.activation });
+  });
+  // The demo medical board console: the board (an OVSE run by this server) signs and submits.
+  app.post('/api/ovse/ovse:jhunjhunu-medical-board/attest', async (c) => {
+    const { mandate, basis } = await body(c, z.object({ mandate: z.string().max(200), basis: z.string().min(5).max(300) }));
+    const m = mandates.get(mandate);
+    if (!m) throw new C.ProtocolError('status.unknown');
+    const attestation = await C.createIncapacityAttestation({ key: keys.ovse.board.privateKey, attester: 'ovse:jhunjhunu-medical-board', principalDid: chainOf(mandate)[0]!.payload.iss, mandate, basis, now: now() });
+    await activate(mandate, attestation);
+    return c.json({ attestation });
+  });
+  app.get('/api/status/dormant', (c) => c.json([...mandates.values()].filter((m) => m.payload.caveats.activation).map((m) => ({ jti: m.payload.jti, label: m.payload.label, to: m.payload.delegate.name, dormant: isDormant(m), activation: m.activation }))));
+
+  // Asks: a delegate needs family co-signatures or the principal's proof of life for one specific request.
+  app.post('/api/asks', async (c) => {
+    const b = await body(c, z.object({ kind: z.enum(['cosign', 'presence']), rid: z.string().max(40), mandate: z.string().max(200).optional(), auth: z.string().max(4000) }));
+    const from = await didAuth(b.auth, 'pratinidhi:ask');
+    const s = sessions.get(b.rid);
+    if (!s || s.status !== 'pending') throw new C.ProtocolError('session.unknown', 'No open request to ask about');
+    let to: string[];
+    let label = '';
+    if (b.kind === 'cosign') {
+      const m = b.mandate ? mandates.get(b.mandate) : undefined;
+      const rule = m?.payload.caveats.cosign;
+      if (!m || !rule) throw new C.ProtocolError('ask.no_cosign_rule');
+      if (!chainOf(m.payload.jti).some((x) => x.payload.sub === from)) throw new C.ProtocolError('ask.not_delegate');
+      to = rule.signers.filter((d) => d !== from);
+      label = m.payload.label;
+    } else {
+      // Presence goes to the principal of a mandate the asker holds.
+      const m = b.mandate ? mandates.get(b.mandate) : undefined;
+      if (!m || !chainOf(m.payload.jti).some((x) => x.payload.sub === from)) throw new C.ProtocolError('ask.not_delegate');
+      to = [chainOf(m.payload.jti)[0]!.payload.iss];
+      label = m.payload.label;
+    }
+    const id = C.randomId(9);
+    asks.set(id, { id, kind: b.kind, rid: b.rid, mandate: b.mandate, to, from, answers: {}, createdAt: Date.now() });
+    const reg = ovses.find((o) => o.id === s.ovse);
+    const fromName = [...mandates.values()].find((m) => m.payload.sub === from)?.payload.delegate.name ?? 'A family member';
+    for (const d of to) notify(d, `${b.kind}.requested`, { ask: id, from: fromName, verifier: reg?.name, verifier_hi: reg?.name_hi, purpose: s.request.purpose, client_id: s.request.client_id, nonce: s.request.nonce, mandate: b.mandate, label });
+    return c.json({ id, to: to.length });
+  });
+  app.post('/api/asks/:id/answer', async (c) => {
+    const a = asks.get(c.req.param('id'));
+    if (!a) throw new C.ProtocolError('ask.unknown');
+    const { token } = await body(c, z.object({ token: z.string().max(4000) }));
+    const s = sessions.get(a.rid)!;
+    // Check the answer now so the asker gets a clear error; the verifier checks again independently.
+    const iss = a.kind === 'cosign' ? C.peekJwt<{ iss: string }>(token, 'approval').payload.iss : a.to[0]!;
+    if (!a.to.includes(iss)) throw new C.ProtocolError('ask.not_addressed');
+    if (a.kind === 'cosign') {
+      await C.verifyJwt(token, C.jwkFromDid(iss), { typ: C.APPROVAL_TYP, now: now(), errorPrefix: 'approval' });
+    } else {
+      // Presence must be signed by the key the Aadhaar VC is bound to: verified against the root's issuer key.
+      await C.verifyPresence(token, C.jwkFromDid(iss), s.request.client_id, s.request.nonce, now());
+    }
+    a.answers[iss] = token;
+    notify(a.from, `${a.kind}.answered`, { ask: a.id, by: iss });
+    return c.json({ ok: true, answered: Object.keys(a.answers).length, of: a.to.length });
+  });
+  app.get('/api/asks/:id', (c) => {
+    const a = asks.get(c.req.param('id'));
+    return a ? c.json({ id: a.id, kind: a.kind, answers: Object.values(a.answers), answered: Object.keys(a.answers).length, of: a.to.length }) : c.json({ error: 'ask.unknown' }, 404);
+  });
+  app.post('/api/asks/:id/decline', async (c) => {
+    const a = asks.get(c.req.param('id'));
+    if (!a) throw new C.ProtocolError('ask.unknown');
+    const { auth } = await body(c, z.object({ auth: z.string().max(4000) }));
+    const who = await didAuth(auth, 'pratinidhi:ask');
+    if (!a.to.includes(who)) throw new C.ProtocolError('ask.not_addressed');
+    notify(a.from, `${a.kind}.declined`, { ask: a.id, by: who });
+    // A declined co-sign is also flagged to the principal: an early-warning signal of possible coercion.
+    if (a.kind === 'cosign' && a.mandate) notify(chainOf(a.mandate)[0]!.payload.iss, 'cosign.declined', { by: who, label: mandates.get(a.mandate)?.payload.label });
+    return c.json({ ok: true });
+  });
+
+  // Simulated death registration (Civil Registration System → UIDAI): deactivates every copy of the
+  // deceased's Aadhaar VC, which stops every mandate rooted in it, pensions and rations included.
+  app.post('/api/issuers/uidai/death-registration', async (c) => {
+    const { residentId } = await body(c, z.object({ residentId: z.string().max(40) }));
+    let n = 0;
+    for (const [, v] of issued) if (v.residentId === residentId && v.active) { v.active = false; n++; }
+    return c.json({ deactivated: n });
   });
 
   // Sahayak agent
