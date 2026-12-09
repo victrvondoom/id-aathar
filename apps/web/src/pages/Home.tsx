@@ -46,6 +46,12 @@ export function HomePage() {
         <Link to="/raksha" className="btn-primary mt-3">{t('Open the Raksha desk', 'रक्षा डेस्क खोलें')}</Link>
         <Link to="/wallet/meena" className="btn-ghost mt-3 ml-2">{t("Meena's wallet (daughter, Pune)", 'मीना का वॉलेट (बेटी, पुणे)')}</Link>
       </section>
+      <section className="card mt-5 border-ink">
+        <h2 className="text-xl font-bold">{t('Stolen phone, no signal', 'फ़ोन चोरी, नेटवर्क नहीं')}</h2>
+        <p className="mt-1 text-[#4b4760]">{t("Kamla's phone is stolen. Ravi and Meena together move her Aadhaar to a new phone (social recovery); UIDAI flips one bit in its signed status list; the ration shop, offline in a 2G village, refuses the thief and serves Kamla, verifying QR-to-QR with no network.", 'कमला का फ़ोन चोरी हो गया। रवि और मीना मिलकर उनका आधार नए फ़ोन पर ले जाते हैं; UIDAI अपनी हस्ताक्षरित सूची में एक बिट बदलता है; 2G गाँव की ऑफ़लाइन राशन दुकान चोर को मना करती है और कमला को राशन देती है — QR से QR, बिना नेटवर्क।')}</p>
+        <a href="/shop" className="btn-primary mt-3">{t('Open the offline ration shop', 'ऑफ़लाइन राशन दुकान खोलें')}</a>
+        <a href="/attacks" className="btn-danger mt-3 ml-2">{t('Attack console: try to break it', 'हमला कंसोल: तोड़कर देखें')}</a>
+      </section>
       <section className="mt-5 grid gap-3 text-sm md:grid-cols-3">
         {[
           ['SD-JWT VC · OID4VCI · OID4VP + DCQL', 'Open standards, Aadhaar claim names'],

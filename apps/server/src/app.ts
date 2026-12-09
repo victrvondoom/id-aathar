@@ -3,7 +3,8 @@
  * registry + Merkle transparency log, E2E-encrypted relay, DID-auth inbox and the Sahayak agent.
  * One process, logically separate services, each with its own keys.
  */
-import { Hono } from 'hono';
+import { Hono, type Context, type Next } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
@@ -13,7 +14,8 @@ type Session = {
   id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
   result?: C.VerificationResult; receipt?: string; offer?: string; createdAt: number; meta?: Record<string, string>;
 };
-type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean };
+type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string };
+type Recovery = { id: string; residentId: string; holder: string; newDid: string; newTp: string; approvals: string[]; status: 'pending' | 'approved'; offer?: string; createdAt: number; deactivated?: number };
 type MandateRec = { jwt: string; payload: C.MandatePayload; revoked: boolean; revokedBy?: string; uses: number; consumed: Set<string>; registeredAt: number; activation?: { by: string; basis: string; at: string } };
 type Ask = { id: string; kind: 'cosign' | 'presence'; rid: string; mandate?: string; to: string[]; from: string; answers: Record<string, string>; createdAt: number };
 
@@ -26,7 +28,8 @@ const PURPOSE_TEXT: Record<string, [string, string]> = {
   'pds.ration_collection': ['December ration: 35 kg rice/wheat (AAY)', 'दिसंबर का राशन: 35 किलो चावल/गेहूँ (AAY)'],
 };
 
-export async function createApp(opts: { dataDir: string; now?: () => Date }) {
+export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean }) {
+  const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
   const now = opts.now ?? (() => new Date());
   const keys: ServerKeys = await loadKeys(opts.dataDir);
   const sessions = new Map<string, Session>();
@@ -38,7 +41,21 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   const logLeaves: Uint8Array[] = [];
   const logEvents: Array<{ index: number; type: string; jti: string; ts: string }> = [];
   const agentState: { bundles: C.MandateBundle[]; tasks: unknown[] } = { bundles: [], tasks: [] };
-  const issued = new Map<number, { active: boolean; residentId?: string }>(); // credential status by random index
+  const issued = new Map<number, { active: boolean; residentId?: string; holderTp: string }>(); // credential status by random index
+  const statusBits = C.newStatusBits(); // IETF Token Status List: 1 = revoked/suspended
+  const STATUS_TTL_S = Number(process.env.STATUS_LIST_TTL_S ?? 86400);
+  type GSet = { jwt: string; set: C.GuardianSet };
+  // residentId → active guardian set, plus a replacement that waits GUARDIAN_DELAY before it counts (a thief holding
+  // the old phone could otherwise swap in accomplices before the owner recovers; the current guardians are told).
+  const guardianSets = new Map<string, GSet & { pending?: GSet & { effectiveAt: number } }>();
+  const GUARDIAN_DELAY_MS = 7 * 86400_000;
+  const activeGuardians = (rid: string) => {
+    const g = guardianSets.get(rid);
+    if (g?.pending && g.pending.effectiveAt <= now().getTime()) guardianSets.set(rid, { jwt: g.pending.jwt, set: g.pending.set });
+    return guardianSets.get(rid);
+  };
+  const recoveries = new Map<string, Recovery>();
+  const deactivate = (idx: number) => { const v = issued.get(idx); if (v?.active) { v.active = false; C.setStatus(statusBits, idx, 1); return 1; } return 0; };
   const lastSeen = new Map<string, number>(); // principal DID → last check-in (incapacity switch)
   const asks = new Map<string, Ask>();
 
@@ -143,9 +160,11 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     resolveIssuerJwk: issuerJwk,
     issuerAccreditedFor: async (iss, vct) => !!registry.issuers.find((i) => i.id === iss && i.vcts.includes(vct)),
     credentialActive: async (status) => {
-      const idx = Number((status as { idx?: number })?.idx);
-      return Number.isNaN(idx) || issued.get(idx)?.active !== false;
+      const idx = (status as Partial<C.StatusRef>)?.status_list?.idx;
+      if (typeof idx !== 'number') throw new C.ProtocolError('status.ref_invalid', 'Credential has no status_list reference');
+      return C.getStatus(statusBits, idx) === 0;
     },
+    requireStatus: true,
     mandateState: async (jti) => {
       const m = mandates.get(jti);
       if (!m) return { registered: false, revoked: false, uses: 0, maxUses: 0 };
@@ -246,11 +265,35 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
     [k, typeof v === 'boolean' ? v : k === 'ResidentImage' ? '[photo received]' : String(v).replace(/(\p{L})[\p{L}\p{M}]*/gu, '$1•••').replace(/\d(?=\d{2})/g, '•')])) })) });
 
   // ---------------------------------------------------------------- HTTP
-  const app = new Hono();
+  const app = new Hono<{ Bindings: { incoming?: { socket?: { remoteAddress?: string } } } }>();
+  // Hardening: security headers, body cap, per-client rate limits (stricter on authority and recovery actions).
+  app.use('*', async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Permissions-Policy', 'geolocation=(), microphone=(self), camera=(self)');
+    c.header('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  });
+  const buckets = new Map<string, { n: number; reset: number }>();
+  const limit = (scope: string, max: number) => async (c: Context, next: Next) => {
+    if (opts.rateLimit === false) return next();
+    const ip = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? 'local';
+    const k = `${scope}|${ip}`, t = Date.now();
+    const b = buckets.get(k);
+    if (!b || b.reset < t) { if (buckets.size > 10_000) buckets.clear(); buckets.set(k, { n: 1, reset: t + 60_000 }); return next(); }
+    if (++b.n > max) { c.header('Retry-After', String(Math.ceil((b.reset - t) / 1000))); return c.json({ error: 'rate.limited', message: 'Too many requests; try again in a minute' }, 429); }
+    return next();
+  };
+  app.use('/api/*', bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ error: 'body.too_large' }, 413) }));
+  app.use('/api/*', limit('all', 1200));
+  for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
+  /** Simulator-only authority actions (civil registry, medical board, reader certs) are off when PRATINIDHI_DEMO=0. */
+  const demoOnly = () => { if (!demo) throw new C.ProtocolError('demo.disabled', 'Simulated authority endpoint disabled (PRATINIDHI_DEMO=0)'); };
   const baseOf = (url: string) => new URL(url).origin;
   app.onError((e, c) => {
     const code = (e as C.ProtocolError).code ?? 'server.error';
-    const status = e instanceof z.ZodError ? 400 : code.startsWith('server') ? 500 : 400;
+    const status = e instanceof z.ZodError ? 400 : code.startsWith('server') ? 500 : code === 'demo.disabled' ? 403 : 400;
     return c.json({ error: code, message: e instanceof z.ZodError ? 'Invalid request body' : e.message }, status);
   });
   const body = async <T>(c: { req: { json: () => Promise<unknown> } }, schema: z.ZodType<T>) => schema.parse(await c.req.json());
@@ -293,14 +336,16 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
       if (await Promise.all(holderKeys.map(C.thumbprint)).then((t) => t.includes(tp))) throw new C.ProtocolError('issuer.duplicate_key', 'Each copy needs its own key');
       holderKeys.push(jwk);
     }
+    // A recovery offer is bound to the new device key the guardians approved: the primary copy must use it.
+    if (o.bindTp && (await C.thumbprint(holderKeys[0]!)) !== o.bindTp) throw new C.ProtocolError('issuer.key_not_approved', 'This offer is bound to the key your guardians approved');
     const credentials = [];
     for (const holderJwk of holderKeys) {
       let idx: number;
-      do idx = crypto.getRandomValues(new Uint32Array(1))[0]!; while (issued.has(idx));
-      issued.set(idx, { active: true, residentId: o.residentId });
+      do idx = crypto.getRandomValues(new Uint32Array(1))[0]! % C.STATUS_LIST_SIZE; while (issued.has(idx));
+      issued.set(idx, { active: true, residentId: o.residentId, holderTp: await C.thumbprint(holderJwk) });
       const { token: credential } = await C.issueSdJwt({
         key: k.privateKey, kid: k.kid,
-        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } },
+        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } } },
         sdClaims: o.claims, now: now(), ttlSeconds: 365 * 86400,
       });
       credentials.push({ credential });
@@ -434,6 +479,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   });
   // The demo medical board console: the board (an OVSE run by this server) signs and submits.
   app.post('/api/ovse/ovse:jhunjhunu-medical-board/attest', async (c) => {
+    demoOnly();
     const { mandate, basis } = await body(c, z.object({ mandate: z.string().max(200), basis: z.string().min(5).max(300) }));
     const m = mandates.get(mandate);
     if (!m) throw new C.ProtocolError('status.unknown');
@@ -509,10 +555,99 @@ export async function createApp(opts: { dataDir: string; now?: () => Date }) {
   // Simulated death registration (Civil Registration System → UIDAI): deactivates every copy of the
   // deceased's Aadhaar VC, which stops every mandate rooted in it, pensions and rations included.
   app.post('/api/issuers/uidai/death-registration', async (c) => {
+    demoOnly();
     const { residentId } = await body(c, z.object({ residentId: z.string().max(40) }));
     let n = 0;
-    for (const [, v] of issued) if (v.residentId === residentId && v.active) { v.active = false; n++; }
+    for (const [idx, v] of issued) if (v.residentId === residentId) n += deactivate(idx);
     return c.json({ deactivated: n });
+  });
+
+  // ---------------------------------------------------------------- Token Status List
+  app.get('/api/issuers/status', async (c) => {
+    const jwt = await C.signStatusList({ key: keys.uidai.privateKey, kid: keys.uidai.kid, uri: `${baseOf(c.req.url)}/api/issuers/status`, bits: statusBits, now: now(), ttlSeconds: STATUS_TTL_S });
+    return c.body(jwt, 200, { 'content-type': 'application/statuslist+jwt', 'cache-control': 'no-cache' });
+  });
+
+  // ---------------------------------------------------------------- Social recovery (guardians → new device)
+  const recoveryView = (r: Recovery) => ({ id: r.id, status: r.status, approvals: r.approvals.length, threshold: guardianSets.get(r.residentId)?.set.threshold ?? 0, guardians: guardianSets.get(r.residentId)?.set.guardians.length ?? 0, deactivated: r.deactivated });
+  app.post('/api/recovery/guardians', async (c) => {
+    const { guardians } = await body(c, z.object({ guardians: z.string().max(4000) }));
+    const set = await C.verifyGuardianSet(guardians, now());
+    const tp = await C.thumbprint(C.jwkFromDid(set.iss));
+    const holder = [...issued.values()].find((v) => v.active && v.holderTp === tp && v.residentId);
+    if (!holder) throw new C.ProtocolError('recovery.not_holder', 'Only the holder of an active Aadhaar VC can name guardians');
+    const prev = activeGuardians(holder.residentId!);
+    if (prev && prev.set.iat >= set.iat) throw new C.ProtocolError('recovery.guardians_stale', 'A newer guardian set is already registered');
+    if (prev) {
+      const effectiveAt = now().getTime() + GUARDIAN_DELAY_MS;
+      prev.pending = { jwt: guardians, set, effectiveAt };
+      for (const g of prev.set.guardians) notify(g, 'guardian.change_pending', { holder: set.iss, effective_at: new Date(effectiveAt).toISOString() });
+      await log('guardians.pending', await C.sha256b64u(guardians));
+      return c.json({ ok: true, pending: true, effective_at: new Date(effectiveAt).toISOString(), threshold: set.threshold, guardians: set.guardians.length });
+    }
+    guardianSets.set(holder.residentId!, { jwt: guardians, set });
+    for (const g of set.guardians) notify(g, 'guardian.added', { holder: set.iss, threshold: set.threshold, of: set.guardians.length });
+    await log('guardians.set', await C.sha256b64u(guardians));
+    return c.json({ ok: true, threshold: set.threshold, guardians: set.guardians.length });
+  });
+  // The new phone proves possession of its new key (DID-auth) and names the resident (demo: via face auth at a CSC).
+  app.post('/api/recovery', async (c) => {
+    const { residentId, auth } = await body(c, z.object({ residentId: z.string().max(40), auth: z.string().max(4000) }));
+    const newDid = await didAuth(auth, 'pratinidhi:recovery');
+    const g = activeGuardians(residentId);
+    if (!g) throw new C.ProtocolError('recovery.no_guardians', 'No guardians were set up for this Aadhaar; visit an enrolment centre');
+    const r: Recovery = { id: C.randomId(16), residentId, holder: g.set.iss, newDid, newTp: await C.thumbprint(C.jwkFromDid(newDid)), approvals: [], status: 'pending', createdAt: Date.now() };
+    recoveries.set(r.id, r);
+    const name = RESIDENTS.find((x) => x.id === residentId)?.ResidentName ?? residentId;
+    for (const gd of g.set.guardians) notify(gd, 'recovery.requested', { rid: r.id, holder: r.holder, name, new_key: r.newTp, new_key_short: r.newTp.slice(0, 8) });
+    return c.json(recoveryView(r));
+  });
+  app.post('/api/recovery/:id/approve', async (c) => {
+    const r = recoveries.get(c.req.param('id'));
+    if (!r) throw new C.ProtocolError('recovery.unknown');
+    const { approval } = await body(c, z.object({ approval: z.string().max(4000) }));
+    const g = activeGuardians(r.residentId);
+    if (!g || g.set.iss !== r.holder) throw new C.ProtocolError('recovery.guardians_changed', 'The guardian set changed; start again');
+    // Each approval must verify on its own before it is kept.
+    await C.verifyRecoveryApprovals({ set: { ...g.set, threshold: 1 }, approvals: [approval], recoveryId: r.id, newKeyThumbprint: r.newTp, now: now() });
+    if (r.status === 'approved') return c.json(recoveryView(r));
+    r.approvals.push(approval);
+    try {
+      await C.verifyRecoveryApprovals({ set: g.set, approvals: r.approvals, recoveryId: r.id, newKeyThumbprint: r.newTp, now: now() });
+    } catch { return c.json(recoveryView(r)); }
+    // Threshold met: revoke every old copy (the stolen phone and all letters rooted in it), offer a fresh VC to the new key.
+    let n = 0;
+    for (const [idx, v] of issued) if (v.residentId === r.residentId) n += deactivate(idx);
+    const res = RESIDENTS.find((x) => x.id === r.residentId)!;
+    const code = C.randomId(12);
+    offers.set(code, { code, issuer: 'uidai', claims: res.claims(now()), residentId: res.id, bindTp: r.newTp });
+    Object.assign(r, { status: 'approved', offer: code, deactivated: n });
+    guardianSets.delete(r.residentId); // the old holder key is gone: the new phone sets guardians again
+    notify(r.holder, 'recovery.completed', { rid: r.id });
+    await log('recovery.completed', r.id);
+    return c.json(recoveryView(r));
+  });
+  app.get('/api/recovery/:id', async (c) => {
+    const r = recoveries.get(c.req.param('id'));
+    if (!r) throw new C.ProtocolError('recovery.unknown');
+    const auth = c.req.query('auth');
+    // Only the new device itself may collect the offer code.
+    const who = auth ? await didAuth(auth, 'pratinidhi:recovery') : null;
+    return c.json({ ...recoveryView(r), ...(who === r.newDid && r.offer ? { offer: r.offer } : {}) });
+  });
+
+  // ---------------------------------------------------------------- Offline reader certificates
+  // The OVSE certifies a key on its shop device so wallets can authenticate it with no network.
+  app.post('/api/ovse/:id/reader-cert', async (c) => {
+    demoOnly();
+    const id = c.req.param('id');
+    const reg = registry.ovses.find((o) => o.id === id && o.status === 'active');
+    const k = ovseKey[id];
+    if (!reg || !k) throw new C.ProtocolError('ovse.unknown');
+    const { auth } = await body(c, z.object({ auth: z.string().max(4000) }));
+    const device = await didAuth(auth, `pratinidhi:reader:${id}`);
+    const cert = await C.issueReaderCert({ ovseKey: k.privateKey, ovseKid: k.kid, ovseId: id, deviceJwk: C.jwkFromDid(device), now: now(), ttlSeconds: 7 * 86400 });
+    return c.json({ cert, ovse: { id: reg.id, name: reg.name, name_hi: reg.name_hi, categories: reg.categories, state: reg.state } });
   });
 
   // Sahayak agent

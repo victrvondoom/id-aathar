@@ -25,6 +25,8 @@ export interface VerifyEnv {
   issuerAccreditedFor: (iss: string, vct: string) => Promise<boolean>;
   /** Credential status (e.g. Aadhaar suspended). Return true when active. */
   credentialActive?: (statusRef: unknown) => Promise<boolean>;
+  /** Reject credentials that carry no status reference (offline verifiers must be able to check revocation). */
+  requireStatus?: boolean;
   /** Mandate registry. */
   mandateState: (jti: string) => Promise<{ registered: boolean; revoked: boolean; revokedBy?: string; uses: number; maxUses: number; dormant?: boolean }>;
   /** Know-your-agent registry. */
@@ -102,10 +104,11 @@ export async function verifyPresentation(
       if (!(await env.issuerAccreditedFor(v.payload.iss, vct))) throw new ProtocolError('vp.issuer_not_accredited', `${v.payload.iss} may not issue ${vct}`);
       pass('issuer_accredited', `${q.id}: issuer accredited in trust registry`);
 
-      if (env.credentialActive && v.payload.status && !(await env.credentialActive(v.payload.status))) {
-        throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
+      if (env.requireStatus && !v.payload.status) throw new ProtocolError('status.ref_invalid', `${q.id}: credential carries no revocation reference`);
+      if (env.credentialActive && v.payload.status) {
+        if (!(await env.credentialActive(v.payload.status))) throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
+        pass('credential_status', `${q.id}: active`);
       }
-      if (env.credentialActive) pass('credential_status', `${q.id}: active`);
 
       if (!requiredClaimsSatisfied(q, v.disclosedNames)) throw new ProtocolError('vp.claims_missing', `${q.id}: requested claims not disclosed`);
       const requested = new Set(q.claims.map((c) => c.path[0]));

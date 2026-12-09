@@ -5,6 +5,7 @@ import { Hash, Shell } from '../ui/Shell';
 import { speak, useLang } from '../lib/i18n';
 import { contact, loadWallet, resetWallet, type Wallet as W } from '../lib/store';
 import * as ops from '../lib/ops';
+import QRCode from 'qrcode';
 
 const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
   kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
@@ -23,6 +24,7 @@ export function WalletPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<ops.LoadedRequest | null>(null);
+  const [offline, setOffline] = useState<ops.OfflineLoaded | null>(null);
   const [params, setParams] = useSearchParams();
   const refresh = useCallback(async () => setW({ ...(await loadWallet(profile, p.name)) }), [profile, p.name]);
 
@@ -63,6 +65,7 @@ export function WalletPage() {
       {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor">{error}</p>}
       {notice && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{notice}</p>}
       {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} />}
+      {offline && <OfflineSheet w={w} o={offline} onClose={() => setOffline(null)} />}
 
       <nav className="mb-5 flex gap-2" aria-label={t('Wallet sections', 'वॉलेट भाग')}>
         {([['home', t('Cards', 'कार्ड')], ['permissions', t('Permission letters', 'अनुमति पत्र')], ['history', t('History', 'इतिहास')]] as const).map(([id, l]) => (
@@ -72,12 +75,15 @@ export function WalletPage() {
 
       {tab === 'home' && (
         <div className="grid gap-5 md:grid-cols-2">
-          {aadhaar ? <AadhaarCard sdJwt={aadhaar.sdJwt} /> : (
+          {aadhaar ? <AadhaarCard sdJwt={aadhaar.sdJwt} /> : w.recovery ? <RecoveryWait w={w} onDone={refresh} /> : (
             <div className="card">
               <h2 className="text-xl font-bold">{t('Get your Aadhaar Verifiable Credential', 'अपना आधार वेरिफ़िएबल क्रेडेंशियल लें')}</h2>
               <p className="my-3 text-[#4b4760]">{t('Face authentication (simulated) → the issuer binds the credential to a key that never leaves this phone.', 'चेहरा प्रमाणीकरण (सिम्युलेटेड) → जारीकर्ता क्रेडेंशियल को ऐसी कुंजी से बाँधता है जो इस फ़ोन से बाहर नहीं जाती।')}</p>
               <button className="btn-primary w-full" disabled={!!busy} onClick={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), () => ops.getAadhaar(w, p.resident))}>
                 {t('Verify face & download', 'चेहरा सत्यापित करें और डाउनलोड करें')}
+              </button>
+              <button className="btn-ghost mt-2 w-full" disabled={!!busy} onClick={() => run(t('Asking your guardians…', 'अभिभावकों से पूछ रहे हैं…'), () => ops.startRecovery(w, p.resident))}>
+                {t('Lost your old phone? Recover with family', 'पुराना फ़ोन खो गया? परिवार की मदद से वापस पाएँ')}
               </button>
             </div>
           )}
@@ -88,8 +94,11 @@ export function WalletPage() {
               <button className="btn-ghost w-full" disabled={!!busy} onClick={() => run('…', async () => setPending(await ops.enrolPmjay(w)))}>{t('Check eligibility', 'पात्रता जाँचें')}</button>
             </div>
           ))}
+          {aadhaar && profile === 'kamla' && <Guardians w={w} run={run} />}
           <Inbox w={w} run={run} />
-          <PasteRequest onLoad={(uri) => run(t('Reading request…', 'अनुरोध पढ़ रहे हैं…'), async () => setPending(await ops.loadRequest(w, uri)))} />
+          <PasteRequest onLoad={(uri) => run(t('Reading request…', 'अनुरोध पढ़ रहे हैं…'), async () => {
+            if (uri.startsWith('PVR1:')) setOffline(await ops.loadOffline(w, uri)); else setPending(await ops.loadRequest(w, uri));
+          })} />
         </div>
       )}
       {tab === 'permissions' && <Permissions w={w} profile={profile} run={run} busy={!!busy} />}
@@ -298,6 +307,16 @@ function Inbox({ w, run }: { w: W; run: (l: string, f: () => Promise<unknown>) =
                   : <span className="chip mt-2 bg-teal text-white">✓ {t('Confirmed', 'पुष्टि हुई')}</span>}
               </>)}
               {m.kind === 'cosign.declined' && <>{t(`A family member declined a co-sign request for "${d.label ?? ''}". If you did not expect this, revoke the permission.`, `परिवार के एक सदस्य ने "${d.label ?? ''}" की सह-स्वीकृति से मना किया। अगर आपको यह अपेक्षित नहीं था, तो अनुमति रद्द करें।`)}</>}
+              {m.kind === 'guardian.added' && <>{t(`You are now a recovery guardian (${d.threshold} of ${d.of} must agree to move this Aadhaar to a new phone).`, `अब आप रिकवरी अभिभावक हैं (नए फ़ोन पर आधार ले जाने के लिए ${d.of} में से ${d.threshold} की सहमति चाहिए)।`)}</>}
+              {m.kind === 'guardian.change_pending' && <b>{t(`Warning: someone using her old phone is replacing her guardians. It takes effect on ${new Date(d.effective_at).toLocaleDateString('en-IN')}. If she did not do this, start recovery now — you are still her guardian until then.`, `चेतावनी: उनके पुराने फ़ोन से कोई अभिभावक बदल रहा है। यह ${new Date(d.effective_at).toLocaleDateString('hi-IN')} से लागू होगा। अगर उन्होंने यह नहीं किया, अभी रिकवरी शुरू करें — तब तक आप ही अभिभावक हैं।`)}</b>}
+              {m.kind === 'recovery.completed' && <>{t('This phone\'s Aadhaar was moved to a new phone by your guardians. Every copy and permission letter on this phone is now cancelled.', 'आपके अभिभावकों ने इस फ़ोन का आधार नए फ़ोन पर ले जाया। इस फ़ोन की हर प्रति और अनुमति पत्र अब रद्द है।')}</>}
+              {m.kind === 'recovery.requested' && (<>
+                <b>{t(`${d.name} says she lost her phone and wants her Aadhaar on a new phone (key ${d.new_key_short}).`, `${d.name} का कहना है कि उनका फ़ोन खो गया है; वे नए फ़ोन (कुंजी ${d.new_key_short}) पर आधार चाहती हैं।`)}</b>
+                <span className="block">{t('Only approve if you spoke to her yourself and she reads you the same key. Approving cancels the old phone everywhere.', 'तभी स्वीकृति दें जब आपने ख़ुद उनसे बात की हो और वे यही कुंजी पढ़कर सुनाएँ। स्वीकृति से पुराना फ़ोन हर जगह रद्द हो जाएगा।')}</span>
+                {handled.includes('rec:' + d.rid) ? <span className="chip mt-2 bg-white">✓ {t('Approved', 'स्वीकृत')}</span> : (
+                  <button className="btn-primary mt-2" onClick={() => run(t('Signing recovery approval…', 'रिकवरी स्वीकृति…'), async () => { await ops.approveRecovery(w, d); mark('rec:' + d.rid); })}>{t('I spoke to her — approve', 'मैंने बात की — स्वीकृति दें')}</button>
+                )}
+              </>)}
               {m.kind.endsWith('.answered') && <>{t('Your request was answered.', 'आपके अनुरोध का उत्तर मिला।')}</>}
               <span className="block text-xs text-[#6b6780]">{new Date(m.ts).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN')}</span>
             </li>
@@ -472,6 +491,81 @@ function History({ w }: { w: W }) {
           </li>
         ))}
       </ol>
+    </div>
+  );
+}
+
+function Guardians({ w, run }: { w: W; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
+  const { t } = useLang();
+  const people = (['ravi', 'meena'] as const).map((p) => contact(p)).filter((x): x is { name: string; did: string } => !!x);
+  if (w.guardians) return (
+    <section className="card border-teal" data-testid="guardians">
+      <h2 className="text-lg font-bold">{t('Family guardians', 'पारिवारिक अभिभावक')} ✓</h2>
+      <p className="text-[#4b4760]">{t(`If this phone is lost or stolen, ${w.guardians.threshold} of your ${w.guardians.dids.length} guardians together can move your Aadhaar to a new phone. One alone cannot.`, `यह फ़ोन खोने या चोरी होने पर आपके ${w.guardians.dids.length} में से ${w.guardians.threshold} अभिभावक मिलकर आपका आधार नए फ़ोन पर ले जा सकते हैं। अकेला कोई नहीं।`)}</p>
+    </section>
+  );
+  return (
+    <section className="card" data-testid="guardians">
+      <h2 className="text-lg font-bold">{t('If your phone is lost or stolen', 'अगर फ़ोन खो जाए या चोरी हो जाए')}</h2>
+      <p className="my-2 text-[#4b4760]">{t('Choose family who together can move your Aadhaar to a new phone and cancel the old one. No OTP to a stolen SIM.', 'ऐसे परिवारजन चुनें जो मिलकर आपका आधार नए फ़ोन पर ले जा सकें और पुराना रद्द कर सकें। चोरी हुए सिम पर OTP नहीं।')}</p>
+      <p className="text-sm">{people.map((x) => x.name).join(' + ') || t('Open Ravi\'s and Meena\'s wallets once first.', 'पहले रवि और मीना के वॉलेट एक बार खोलें।')}</p>
+      <button className="btn-primary mt-2 w-full" disabled={people.length < 2} onClick={() => run(t('Signing guardian list…', 'अभिभावक सूची…'), () => ops.setGuardians(w, people.map((x) => x.did), 2))}>
+        {t('Make them my guardians (both must agree)', 'इन्हें अभिभावक बनाएँ (दोनों की सहमति ज़रूरी)')}
+      </button>
+    </section>
+  );
+}
+
+function RecoveryWait({ w, onDone }: { w: W; onDone: () => Promise<void> }) {
+  const { t } = useLang();
+  const [st, setSt] = useState<{ approvals: number; threshold: number } | null>(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    let live = true;
+    const tick = async () => {
+      try { const r = await ops.pollRecovery(w); if (!live) return; if (r) setSt(r); if (!w.recovery) await onDone(); } catch (e) { if (live) setErr(e instanceof Error ? e.message : String(e)); }
+    };
+    tick(); const id = setInterval(tick, 2000);
+    return () => { live = false; clearInterval(id); };
+  }, [w.recovery?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <section className="card border-haldi bg-haldi-soft" data-testid="recovery-wait">
+      <h2 className="text-xl font-bold">{t('Waiting for your guardians', 'अभिभावकों की प्रतीक्षा')}</h2>
+      <p className="my-2">{t('Call them and read out this phone\'s key:', 'उन्हें फ़ोन करें और इस फ़ोन की कुंजी पढ़कर सुनाएँ:')} <Hash v={w.did} n={20} /></p>
+      <p className="text-2xl font-bold" data-testid="recovery-count">{st ? `${st.approvals} / ${st.threshold}` : '…'} {t('approved', 'स्वीकृत')}</p>
+      {err && <p className="text-sindoor">{err}</p>}
+    </section>
+  );
+}
+
+function OfflineSheet({ w, o, onClose }: { w: W; o: ops.OfflineLoaded; onClose: () => void }) {
+  const { t, lang } = useLang();
+  const [code, setCode] = useState('');
+  const [img, setImg] = useState('');
+  const claims = o.request.dcql_query.credentials[0]!.claims.map((c) => c.path[0]!);
+  return (
+    <div role="dialog" aria-label={t('Offline request', 'ऑफ़लाइन अनुरोध')} className="fixed inset-0 z-20 grid place-items-center bg-black/40 p-4">
+      <div className="card max-h-[90vh] w-full max-w-lg overflow-auto">
+        <p className="chip mb-2 bg-violet-soft">📵 {t('No network needed', 'नेटवर्क ज़रूरी नहीं')}</p>
+        <h2 className="text-xl font-bold">{lang === 'hi' ? o.shop.name_hi : o.shop.name}</h2>
+        <p className="text-teal">✓ {t('Shop device certified by a registered shop (checked on this phone)', 'दुकान का उपकरण पंजीकृत दुकान द्वारा प्रमाणित (इसी फ़ोन पर जाँचा गया)')}</p>
+        <p className="my-2">{lang === 'hi' ? o.request.purpose.text_hi : o.request.purpose.text_en}</p>
+        <p>{t('Shares only:', 'केवल साझा होगा:')} <b>{claims.map((c) => C.claimLabel(C.VCT.AADHAAR, c, lang)).join(', ')}</b>{o.held.pairwise && <> · {t('a private copy just for this shop', 'केवल इस दुकान के लिए निजी प्रति')}</>}</p>
+        {!code ? (
+          <div className="mt-4 flex gap-2">
+            <button className="btn-primary flex-1" onClick={async () => { const c = await ops.shareOffline(w, o); setCode(c); setImg(await QRCode.toDataURL(c, { errorCorrectionLevel: 'L', margin: 1 }).catch(() => '')); }}>{t('Share these', 'यह साझा करें')}</button>
+            <button className="btn-ghost" onClick={onClose}>{t('Cancel', 'रद्द करें')}</button>
+          </div>
+        ) : (
+          <div className="mt-4">
+            <p className="font-bold">{t('Show this QR to the shopkeeper', 'यह QR दुकानदार को दिखाएँ')}</p>
+            {img && <img src={img} alt={t('Response QR code', 'उत्तर QR कोड')} className="mx-auto my-2 w-64" />}
+            <textarea readOnly data-testid="offline-response" value={code} className="h-20 w-full rounded-xl border border-line p-2 font-mono text-xs" />
+            <p className="text-sm text-[#6b6780]">{code.length} {t('characters — fits one QR code', 'अक्षर — एक QR कोड में')}</p>
+            <button className="btn-ghost mt-2 w-full" onClick={onClose}>{t('Done', 'हो गया')}</button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

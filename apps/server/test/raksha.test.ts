@@ -51,7 +51,7 @@ describe('Raksha end-to-end', async () => {
     expect(issued.json.credentials).toHaveLength(3);
     const ids = [aadhaar, copyA, copyB].map((t) => C.peekJwt<any>(C.splitSdJwt(t).jwt, 'x').payload);
     expect(new Set(ids.map((p) => p.id)).size).toBe(3);
-    expect(new Set(ids.map((p) => p.status.idx)).size).toBe(3);
+    expect(new Set(ids.map((p) => p.status.status_list.idx)).size).toBe(3);
   });
 
   it('₹80,000 withdrawal: Ravi alone is refused; with Meena co-signing it goes through', async () => {

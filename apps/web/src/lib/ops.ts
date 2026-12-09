@@ -6,7 +6,15 @@ const PREAUTH = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
 const statusBase = () => `${location.origin}/api/status/mandates`;
 let registryCache: C.RegistrySnapshot | null = null;
 export async function registry() {
-  return (registryCache ??= await api<C.RegistrySnapshot>('/api/registry'));
+  if (!registryCache) {
+    registryCache = await api<C.RegistrySnapshot>('/api/registry');
+    // Cached so the wallet can authenticate an offline shop with no network.
+    localStorage.setItem('registry-cache', JSON.stringify(registryCache));
+  }
+  return registryCache;
+}
+export function cachedRegistry(): C.RegistrySnapshot | null {
+  return registryCache ?? JSON.parse(localStorage.getItem('registry-cache') ?? 'null');
 }
 
 /** OID4VCI pre-authorised code flow. `copies` extra pairwise copies are batch-issued, each to a fresh key. */
@@ -237,4 +245,66 @@ export async function inbox(w: Wallet) {
 
 export async function mandateStatus(jti: string) {
   return api<{ revoked: boolean; uses: number; max_uses: number; exp: number; dormant?: boolean }>(`/api/status/mandates/${jti}`);
+}
+
+// ---------------------------------------------------------------- Social recovery
+/** While she still has her phone: name guardians (signed with the key her Aadhaar VC is bound to). */
+export async function setGuardians(w: Wallet, guardians: string[], threshold: number) {
+  const jwt = await C.createGuardianSet({ key: w.key.privateKey, jwk: w.key.publicJwk, guardians, threshold, now: new Date() });
+  await api('/api/recovery/guardians', { guardians: jwt });
+  w.guardians = { dids: guardians, threshold, at: new Date().toISOString() };
+  await log(w, 'shared', { guardians: guardians.length, threshold });
+  await saveWallet(w);
+}
+/** On the new phone: ask the guardians to move the Aadhaar VC to this phone's key. */
+export async function startRecovery(w: Wallet, residentId: string) {
+  const r = await api<{ id: string; threshold: number; guardians: number }>('/api/recovery', { residentId, auth: await didAuth(w, 'pratinidhi:recovery') });
+  w.recovery = { id: r.id, startedAt: new Date().toISOString() };
+  await saveWallet(w);
+  return r;
+}
+export async function pollRecovery(w: Wallet) {
+  if (!w.recovery) return null;
+  const r = await api<{ status: string; approvals: number; threshold: number; guardians: number; offer?: string; deactivated?: number }>(`/api/recovery/${w.recovery.id}?auth=${encodeURIComponent(await didAuth(w, 'pratinidhi:recovery'))}`);
+  if (r.offer) {
+    await receiveCredential(w, r.offer, C.SIM_ISSUERS.UIDAI, 3);
+    await log(w, 'credential.received', { recovered: true, old_copies_revoked: r.deactivated });
+    w.recovery = undefined;
+    await saveWallet(w);
+  }
+  return r;
+}
+export async function approveRecovery(w: Wallet, d: Record<string, any>) {
+  const approval = await C.createRecoveryApproval({ key: w.key.privateKey, jwk: w.key.publicJwk, recoveryId: d.rid, newKeyThumbprint: d.new_key, holder: d.holder, now: new Date() });
+  await api(`/api/recovery/${d.rid}/approve`, { approval });
+  await log(w, 'shared', { recovery_approved_for: d.name, new_key: d.new_key_short });
+  await saveWallet(w);
+}
+
+// ---------------------------------------------------------------- Offline (QR in, QR out, no network)
+export interface OfflineLoaded { request: C.RequestObject; shop: C.OvseRegistration; held: Held }
+export async function loadOffline(w: Wallet, code: string): Promise<OfflineLoaded> {
+  const { jwt } = await C.unpackQr<{ jwt: string }>('PVR1', code);
+  const reg = cachedRegistry();
+  if (!reg) throw new Error('Open the wallet once with network so it can save the list of registered shops.');
+  const { request } = await C.inspectOfflineRequest(jwt, reg, new Date());
+  const shop = reg.ovses.find((o) => o.id === request.client_id)!;
+  if (request.dcql_query.credentials.length !== 1) throw new Error('Offline requests ask for one card only.');
+  const vct = request.dcql_query.credentials[0]!.meta.vct_values[0]!;
+  // Kavach, offline: the shop may ask only what its registration allows for this purpose.
+  const allowed = shop.purposes[request.purpose.code]?.[vct] ?? [];
+  const extra = request.dcql_query.credentials[0]!.claims.map((c) => c.path[0]!).filter((c) => !allowed.includes(c));
+  if (extra.length) throw new Error(`Kavach blocked this: the shop is not registered to ask for ${extra.join(', ')}.`);
+  const pick = C.pickPairwiseCopy(w.credentials, w.pairwiseMap ?? {}, request.client_id, vct);
+  const c = pick.cred ?? w.credentials.find((x) => x.vct === vct && !x.pairwise);
+  if (!c) throw new Error('You do not have the card this shop asks for.');
+  if (pick.cred && pick.assignments !== w.pairwiseMap) { w.pairwiseMap = pick.assignments; await saveWallet(w); }
+  return { request, shop, held: { id: c.id, vct, sdJwt: c.sdJwt, key: c.key ?? w.key, pairwise: c.pairwise } };
+}
+export async function shareOffline(w: Wallet, o: OfflineLoaded) {
+  const claims = o.request.dcql_query.credentials[0]!.claims.map((c) => c.path[0]!);
+  const vp = await C.buildVpToken({ request: o.request, key: o.held.key.privateKey, now: new Date(), selections: [{ queryId: o.request.dcql_query.credentials[0]!.id, sdJwt: o.held.sdJwt, claims }] });
+  await log(w, 'shared', { verifier: o.request.client_id, purpose: o.request.purpose.code, claims, offline: true });
+  await saveWallet(w);
+  return C.packQr('PVP1', vp);
 }

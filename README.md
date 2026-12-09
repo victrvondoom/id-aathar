@@ -25,6 +25,17 @@ Pratinidhi turns the Aadhaar Verifiable Credential into **permission letters** (
 
 Raksha desk (`/raksha`, simulated OVSEs): bank, pension office, ration shop, hospital, medical board, collusion test, and a simulated civil-registration death notice that deactivates every copy.
 
+### Stolen phone, no signal (`/shop`, `/attacks`)
+
+| Idea | In Pratinidhi |
+|---|---|
+| Argent / ERC-4337 social recovery | **Guardian recovery**: while she has her phone, Kamla signs a guardian set with her credential key. A new phone gets her Aadhaar VC only with M distinct guardian approvals naming that recovery and that new key. A replacement guardian set waits 7 days and the current guardians are warned, so a thief can't swap in accomplices |
+| On-chain revocation bitmap | **IETF Token Status List**: one signed, zlib-compressed bitstring (2^17 slots, random index per copy). Verifiers read one bit, so UIDAI never learns who was checked. Recovery and death registration flip bits |
+| mDL reader auth (ISO 18013-5) | **Offline QR counter**: the shop's OVSE certifies a device key. Offline, the device signs a request QR, the wallet answers with a compressed vp_token QR (under 2,900 chars), and the device verifies issuer, holder binding, nonce and revocation from its cached list. An expired list fails closed |
+| Audit contests | **Attack console**: 10 real attacks (replay, tampering, copied credential, forged letter, fake co-sign, fake life certificate, stolen phone offline, stale list, fake shop, recovery hijack). Each runs its honest twin first. The same suite is a unit test |
+
+Hardening: CSP and security headers, 256 KiB body cap, per-client rate limits (stricter on recovery and authority endpoints), `PRATINIDHI_DEMO=0` turns off simulated authority endpoints (death registration, medical board, reader certificates), a non-root Docker image with a health check, and GitHub Actions CI (typecheck, unit, build, Playwright).
+
 Standards: SD-JWT VC (UIDAI claim names such as `ResidentName`, `AgeAbove75`), OID4VCI pre-authorised code with proof of possession, OID4VP request-by-reference with DCQL `claim_sets` and `direct_post`, `did:jwk`, ES256. Wallet keys are non-extractable WebCrypto keys stored in IndexedDB. Permission letters travel through an AES-GCM drop whose key sits in the URL fragment, so the relay only ever sees ciphertext.
 
 ## Run
@@ -51,9 +62,9 @@ npm run typecheck
 PW_CHROMIUM=/path/to/chrome npm run test:e2e
 ```
 
-- 34 core tests: SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs
-- 4 server integration tests: issuance → NHA enrolment → scam block → delegation → agent booking → single-use enforcement → cascading revoke
-- 3 Playwright journeys. Screenshots are in `docs/screenshots/`
+- Core tests: SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs, Raksha, Token Status List, guardian sets, QR packing, and the 10-attack suite
+- Server integration tests: issuance → enrolment → delegation → agent → revoke; Raksha; guardian recovery, a thief's guardian swap, offline shop verification, security headers, body cap, demo gate, rate limits
+- 5 Playwright journeys (run with one worker: they share one demo server). Screenshots are in `docs/screenshots/`
 
 ## Layout
 

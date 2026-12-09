@@ -16,6 +16,9 @@ export interface Wallet {
   ledger: C.LedgerEntry[];
   /** `${vct}|${client_id}` → pairwise credential id */
   pairwiseMap?: Record<string, string>;
+  /** Social recovery: who can move this Aadhaar to a new phone, and a recovery in progress on this (new) phone. */
+  guardians?: { dids: string[]; threshold: number; at: string };
+  recovery?: { id: string; startedAt: string };
 }
 
 const DB = 'pratinidhi-wallet';

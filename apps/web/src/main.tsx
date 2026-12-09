@@ -8,6 +8,8 @@ import { WalletPage } from './pages/Wallet';
 import { AgentPage } from './pages/Agent';
 import { OvsePage } from './pages/Ovse';
 import { RakshaPage } from './pages/Raksha';
+import { ShopPage } from './pages/Shop';
+import { AttacksPage } from './pages/Attacks';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -19,6 +21,8 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/agent" element={<AgentPage />} />
           <Route path="/ovse" element={<OvsePage />} />
           <Route path="/raksha" element={<RakshaPage />} />
+          <Route path="/shop" element={<ShopPage />} />
+          <Route path="/attacks" element={<AttacksPage />} />
         </Routes>
       </BrowserRouter>
     </LangProvider>
