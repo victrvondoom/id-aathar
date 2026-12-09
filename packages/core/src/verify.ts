@@ -10,6 +10,7 @@ import { verifyMandateChain, type MandateDelegate, type MandatePayload } from '.
 import type { RequestObject, VpToken } from './oid4vp';
 import { peekJwt } from './jwt';
 import { splitSdJwt, verifyKeyBinding, verifySdJwt } from './sdjwt';
+import { verifyApprovals, verifyPresence } from './raksha';
 
 export interface VerifierProfile {
   id: string;
@@ -24,8 +25,10 @@ export interface VerifyEnv {
   issuerAccreditedFor: (iss: string, vct: string) => Promise<boolean>;
   /** Credential status (e.g. Aadhaar suspended). Return true when active. */
   credentialActive?: (statusRef: unknown) => Promise<boolean>;
+  /** Reject credentials that carry no status reference (offline verifiers must be able to check revocation). */
+  requireStatus?: boolean;
   /** Mandate registry. */
-  mandateState: (jti: string) => Promise<{ registered: boolean; revoked: boolean; revokedBy?: string; uses: number; maxUses: number }>;
+  mandateState: (jti: string) => Promise<{ registered: boolean; revoked: boolean; revokedBy?: string; uses: number; maxUses: number; dormant?: boolean }>;
   /** Know-your-agent registry. */
   agentRegistration: (did: string) => Promise<{ registered: boolean; name?: string; provider?: string }>;
 }
@@ -101,10 +104,11 @@ export async function verifyPresentation(
       if (!(await env.issuerAccreditedFor(v.payload.iss, vct))) throw new ProtocolError('vp.issuer_not_accredited', `${v.payload.iss} may not issue ${vct}`);
       pass('issuer_accredited', `${q.id}: issuer accredited in trust registry`);
 
-      if (env.credentialActive && v.payload.status && !(await env.credentialActive(v.payload.status))) {
-        throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
+      if (env.requireStatus && !v.payload.status) throw new ProtocolError('status.ref_invalid', `${q.id}: credential carries no revocation reference`);
+      if (env.credentialActive && v.payload.status) {
+        if (!(await env.credentialActive(v.payload.status))) throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
+        pass('credential_status', `${q.id}: active`);
       }
-      if (env.credentialActive) pass('credential_status', `${q.id}: active`);
 
       if (!requiredClaimsSatisfied(q, v.disclosedNames)) throw new ProtocolError('vp.claims_missing', `${q.id}: requested claims not disclosed`);
       const requested = new Set(q.claims.map((c) => c.path[0]));
@@ -120,7 +124,7 @@ export async function verifyPresentation(
       holderJwk = cnf;
 
       if (!v.kbJwt) throw new ProtocolError('kb.missing', `${q.id}: no key binding`);
-      const kbPeek = peekJwt<{ pratinidhi?: { chain?: string[] } } & Record<string, unknown>>(v.kbJwt, 'kb').payload;
+      const kbPeek = peekJwt<{ pratinidhi?: { chain?: string[]; approvals?: string[]; presence?: string } } & Record<string, unknown>>(v.kbJwt, 'kb').payload;
       const chain = kbPeek.pratinidhi?.chain;
 
       if (!chain) {
@@ -128,6 +132,7 @@ export async function verifyPresentation(
         chainSignature = '';
         await verifyKeyBinding(v, cnf, { aud: request.client_id, nonce: request.nonce, now: env.now });
         pass('holder_binding', `${q.id}: presented by the credential holder`);
+        if (request.purpose.presence_required) pass('principal_presence', 'The holder signed this request personally');
       } else {
         const sig = chain.join('.');
         if (chainSignature !== null && chainSignature !== sig) throw new ProtocolError('vp.composite_actor_mismatch', 'Credentials presented under different mandates');
@@ -153,7 +158,28 @@ export async function verifyPresentation(
             if (st.revoked) throw new ProtocolError('status.revoked', `Mandate "${link.label}" was revoked`, { jti: link.jti });
             if (st.uses >= st.maxUses) throw new ProtocolError('status.exhausted', `Mandate "${link.label}" has no uses left`, { jti: link.jti });
           }
-          pass('mandate_status', 'No link revoked; uses remaining on every link');
+          for (const link of vc.links) {
+            if (!link.caveats.activation) continue;
+            const st = await env.mandateState(link.jti);
+            // Fail closed: an activation mandate is usable only when the registry positively says it is active.
+            if (st.dormant !== false) throw new ProtocolError('status.dormant', `Mandate "${link.label}" is dormant until incapacity is attested`, { jti: link.jti });
+          }
+          pass('mandate_status', 'No link revoked or dormant; uses remaining on every link');
+
+          const presenterDid = vc.links[vc.links.length - 1]!.sub;
+          const approvals = Array.isArray(kbPeek.pratinidhi?.approvals) ? kbPeek.pratinidhi.approvals.filter((a): a is string => typeof a === 'string') : [];
+          for (const link of vc.links) {
+            if (!link.caveats.cosign) continue;
+            const who = await verifyApprovals({ rule: link.caveats.cosign, approvals, mandate: link.jti, clientId: request.client_id, nonce: request.nonce, purpose: request.purpose.code, presenterDid, now: env.now });
+            pass('family_cosign', `"${link.label}": ${who.length} of ${link.caveats.cosign.signers.length} family members approved this use`);
+          }
+
+          if (request.purpose.presence_required) {
+            const presence = kbPeek.pratinidhi?.presence;
+            if (typeof presence !== 'string') throw new ProtocolError('presence.missing', 'This needs the holder to confirm in person; a delegate cannot stand in');
+            await verifyPresence(presence, cnf, request.client_id, request.nonce, env.now);
+            pass('principal_presence', 'The holder personally confirmed (fresh liveness signature) while the delegate submitted');
+          }
           let agent: { name?: string; provider?: string } | undefined;
           if (vc.finalDelegate.kind === 'ai_agent') {
             const reg = await env.agentRegistration(vc.links[vc.links.length - 1]!.sub);

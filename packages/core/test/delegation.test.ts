@@ -98,6 +98,16 @@ describe('mandate issuance and attenuation', () => {
     await expect(verifyMandateChain([root.jwt, forged], w.kamla.publicJwk, NOW)).rejects.toMatchObject({ code: 'chain.attenuation_violated' });
   });
 
+  it('rejects a hand-signed child that drops max_depth to escape the depth limit', async () => {
+    const { w, root, child } = await setup();
+    const c = decodeMandate(child.jwt) as unknown as Record<string, any>;
+    const noDepth = { ...c, caveats: { max_uses: 1, can_redelegate: true, allow_agents: true } };
+    const forged = await signJwt(noDepth, { key: w.ravi.privateKey, typ: MANDATE_TYP });
+    await expect(verifyMandateChain([root.jwt, forged], w.kamla.publicJwk, NOW)).rejects.toMatchObject({ code: 'mandate.caveat_invalid' });
+    const deep = await signJwt({ ...c, depth: 3 }, { key: w.ravi.privateKey, typ: MANDATE_TYP });
+    await expect(verifyMandateChain([root.jwt, deep], w.kamla.publicJwk, NOW)).rejects.toMatchObject({ code: 'mandate.depth_exceeded' });
+  });
+
   it('rejects a chain not rooted in the credential holder', async () => {
     const { w, root } = await setup();
     await expect(verifyMandateChain([root.jwt], w.ravi.publicJwk, NOW)).rejects.toMatchObject({ code: 'chain.root_not_principal' });

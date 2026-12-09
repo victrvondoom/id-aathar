@@ -1,0 +1,571 @@
+import { useCallback, useEffect, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
+import * as C from '@pratinidhi/core';
+import { Hash, Shell } from '../ui/Shell';
+import { speak, useLang } from '../lib/i18n';
+import { contact, loadWallet, resetWallet, type Wallet as W } from '../lib/store';
+import * as ops from '../lib/ops';
+import QRCode from 'qrcode';
+
+const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
+  kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
+  ravi: { name: 'Ravi Kumar', resident: 'ravi', hi: 'रवि कुमार' },
+  meena: { name: 'Meena Sharma', resident: 'meena', hi: 'मीना शर्मा' },
+};
+type Tab = 'home' | 'permissions' | 'history';
+
+export function WalletPage() {
+  const { profile = 'kamla' } = useParams();
+  const p = PROFILES[profile] ?? PROFILES.kamla!;
+  const { t, lang } = useLang();
+  const [w, setW] = useState<W | null>(null);
+  const [tab, setTab] = useState<Tab>('home');
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState<ops.LoadedRequest | null>(null);
+  const [offline, setOffline] = useState<ops.OfflineLoaded | null>(null);
+  const [params, setParams] = useSearchParams();
+  const refresh = useCallback(async () => setW({ ...(await loadWallet(profile, p.name)) }), [profile, p.name]);
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(label); setError('');
+    try { await fn(); await refresh(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(''); }
+  };
+
+  useEffect(() => { refresh(); }, [refresh]);
+  // Every time the principal opens her wallet she checks in: incapacity mandates keep sleeping.
+  useEffect(() => { if (w && w.credentials.length) ops.heartbeat(w); }, [w?.did, w?.credentials.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A second letter link differs only in its #fragment: same-document navigation, so listen for it.
+  const [hash, setHash] = useState(location.hash);
+  useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f); }, []);
+  // Incoming verification request (?request_uri=) or permission letter (#drop=…&k=…)
+  useEffect(() => {
+    if (!w) return;
+    const uri = params.get('request_uri');
+    if (uri) { setParams({}, { replace: true }); run(t('Reading request…', 'अनुरोध पढ़ रहे हैं…'), async () => setPending(await ops.loadRequest(w, uri))); }
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (h.get('drop') && h.get('k')) {
+      history.replaceState(null, '', location.pathname);
+      run(t('Opening permission letter…', 'अनुमति पत्र खोल रहे हैं…'), async () => {
+        const b = await ops.acceptDrop(w, h.get('drop')!, h.get('k')!);
+        setNotice(t(`${b.from.name} gave you a permission letter for ${b.principalName}.`, `${b.from.name} ने आपको ${b.principalName} के लिए अनुमति पत्र दिया।`));
+        setTab('permissions');
+      });
+    }
+  }, [w?.profile, hash, params.get('request_uri')]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (!w) return <Shell title="…">{null}</Shell>;
+  const aadhaar = w.credentials.find((c) => c.vct === C.VCT.AADHAAR);
+  const pmjay = w.credentials.find((c) => c.vct === C.VCT.PMJAY);
+
+  return (
+    <Shell title={t(`${p.name}'s wallet`, `${p.hi} का वॉलेट`)} subtitle={t('Your Aadhaar, your consent, your permission letters.', 'आपका आधार, आपकी सहमति, आपके अनुमति पत्र।')}>
+      {busy && <p role="status" className="card mb-4 border-violet bg-violet-soft">{busy}</p>}
+      {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor">{error}</p>}
+      {notice && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{notice}</p>}
+      {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} />}
+      {offline && <OfflineSheet w={w} o={offline} onClose={() => setOffline(null)} />}
+
+      <nav className="mb-5 flex gap-2" aria-label={t('Wallet sections', 'वॉलेट भाग')}>
+        {([['home', t('Cards', 'कार्ड')], ['permissions', t('Permission letters', 'अनुमति पत्र')], ['history', t('History', 'इतिहास')]] as const).map(([id, l]) => (
+          <button key={id} onClick={() => setTab(id)} aria-current={tab === id} className={tab === id ? 'btn-primary' : 'btn-ghost'}>{l}</button>
+        ))}
+      </nav>
+
+      {tab === 'home' && (
+        <div className="grid gap-5 md:grid-cols-2">
+          {aadhaar ? <AadhaarCard sdJwt={aadhaar.sdJwt} /> : w.recovery ? <RecoveryWait w={w} onDone={refresh} /> : (
+            <div className="card">
+              <h2 className="text-xl font-bold">{t('Get your Aadhaar Verifiable Credential', 'अपना आधार वेरिफ़िएबल क्रेडेंशियल लें')}</h2>
+              <p className="my-3 text-[#4b4760]">{t('Face authentication (simulated) → the issuer binds the credential to a key that never leaves this phone.', 'चेहरा प्रमाणीकरण (सिम्युलेटेड) → जारीकर्ता क्रेडेंशियल को ऐसी कुंजी से बाँधता है जो इस फ़ोन से बाहर नहीं जाती।')}</p>
+              <button className="btn-primary w-full" disabled={!!busy} onClick={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), () => ops.getAadhaar(w, p.resident))}>
+                {t('Verify face & download', 'चेहरा सत्यापित करें और डाउनलोड करें')}
+              </button>
+              <button className="btn-ghost mt-2 w-full" disabled={!!busy} onClick={() => run(t('Asking your guardians…', 'अभिभावकों से पूछ रहे हैं…'), () => ops.startRecovery(w, p.resident))}>
+                {t('Lost your old phone? Recover with family', 'पुराना फ़ोन खो गया? परिवार की मदद से वापस पाएँ')}
+              </button>
+            </div>
+          )}
+          {aadhaar && (pmjay ? <PmjayCard sdJwt={pmjay.sdJwt} /> : profile === 'kamla' && (
+            <div className="card">
+              <h2 className="text-xl font-bold">{t('Ayushman Vay Vandana card (70+)', 'आयुष्मान वय वंदना कार्ड (70+)')}</h2>
+              <p className="my-3 text-[#4b4760]">{t('Prove you are above 75 with your Aadhaar VC — your date of birth is not shared.', 'आधार VC से साबित करें कि आपकी आयु 75+ है — जन्मतिथि साझा नहीं होती।')}</p>
+              <button className="btn-ghost w-full" disabled={!!busy} onClick={() => run('…', async () => setPending(await ops.enrolPmjay(w)))}>{t('Check eligibility', 'पात्रता जाँचें')}</button>
+            </div>
+          ))}
+          {aadhaar && profile === 'kamla' && <Guardians w={w} run={run} />}
+          <Inbox w={w} run={run} />
+          <PasteRequest onLoad={(uri) => run(t('Reading request…', 'अनुरोध पढ़ रहे हैं…'), async () => {
+            if (uri.startsWith('PVR1:')) setOffline(await ops.loadOffline(w, uri)); else setPending(await ops.loadRequest(w, uri));
+          })} />
+        </div>
+      )}
+      {tab === 'permissions' && <Permissions w={w} profile={profile} run={run} busy={!!busy} />}
+      {tab === 'history' && <History w={w} />}
+      <button className="mt-8 text-sm text-[#6b6780] underline" onClick={async () => { if (confirm(t('Delete this wallet and its keys?', 'यह वॉलेट और कुंजियाँ मिटाएँ?'))) { await resetWallet(profile); location.reload(); } }}>
+        {t('Reset this demo wallet', 'यह डेमो वॉलेट रीसेट करें')}
+      </button>
+      <p className="mt-2 text-sm text-[#6b6780]">{t('Wallet ID', 'वॉलेट आईडी')}: <Hash v={w.did} n={28} /> · {lang === 'hi' ? 'कुंजी इस ब्राउज़र से निर्यात नहीं हो सकती' : 'private key is non-extractable'}</p>
+    </Shell>
+  );
+}
+
+function useClaims(sdJwt: string) {
+  const [c, setC] = useState<Record<string, unknown> | null>(null);
+  useEffect(() => { Promise.all(C.splitSdJwt(sdJwt).disclosures.map(C.decodeDisclosure)).then((ds) => setC(Object.fromEntries(ds.map((x) => [x.name, x.value])))); }, [sdJwt]);
+  return c;
+}
+
+function AadhaarCard({ sdJwt }: { sdJwt: string }) {
+  const c = useClaims(sdJwt);
+  const { t } = useLang();
+  if (!c) return null;
+  return (
+    <article className="card overflow-hidden p-0" aria-label="Aadhaar Verifiable Credential">
+      <div className="flex items-center justify-between bg-gradient-to-r from-[#f4a259] via-white to-[#5aa469] px-5 py-2 text-sm font-semibold">
+        <span>{t('Aadhaar Verifiable Credential', 'आधार वेरिफ़िएबल क्रेडेंशियल')}</span><span className="chip bg-white/80 text-xs">{t('simulated issuer', 'सिम्युलेटेड')}</span>
+      </div>
+      <div className="flex gap-4 p-5">
+        <img src={String(c.ResidentImage)} alt="" className="h-28 w-24 rounded-lg border border-line" />
+        <div className="min-w-0">
+          <p className="text-xl font-bold">{String(c.ResidentName)}</p>
+          <p className="hi text-lg">{String(c.LocalResidentName)}</p>
+          <p className="mt-1">{t('DOB', 'जन्मतिथि')}: {String(c.Dob)} · {String(c.Gender)}</p>
+          <p>{String(c.District)}, {String(c.State)}</p>
+          <p className="font-mono text-sm">{String(c.MaskedUID)}</p>
+        </div>
+      </div>
+      <p className="border-t border-line px-5 py-2 text-sm text-teal">✓ {t(`${Object.keys(c).length} fields, each shareable separately`, `${Object.keys(c).length} जानकारियाँ, हर एक अलग से साझा की जा सकती है`)}</p>
+    </article>
+  );
+}
+
+function PmjayCard({ sdJwt }: { sdJwt: string }) {
+  const c = useClaims(sdJwt);
+  const { t } = useLang();
+  if (!c) return null;
+  return (
+    <article className="card border-teal" aria-label="Ayushman card">
+      <p className="label">{t('Ayushman Bharat PM-JAY · simulated NHA issuer', 'आयुष्मान भारत PM-JAY · सिम्युलेटेड')}</p>
+      <p className="mt-1 text-xl font-bold">{String(c.Scheme)}</p>
+      <p>{String(c.BeneficiaryName)} · <span className="font-mono">{String(c.PmjayId)}</span></p>
+      <p className="text-teal">{String(c.Coverage)} · {t('valid till', 'मान्य')} {String(c.ValidUntil)}</p>
+    </article>
+  );
+}
+
+function PasteRequest({ onLoad }: { onLoad: (uri: string) => void }) {
+  const { t } = useLang();
+  const [v, setV] = useState('');
+  return (
+    <form className="card" onSubmit={(e) => { e.preventDefault(); const m = v.match(/request_uri=([^&\s]+)/); onLoad(m ? decodeURIComponent(m[1]!) : v.trim()); }}>
+      <h2 className="text-lg font-bold">{t('Someone asking for your details?', 'कोई आपकी जानकारी माँग रहा है?')}</h2>
+      <p className="mb-2 text-[#4b4760]">{t('Paste the link or scan the QR. Kavach checks it before anything is shared.', 'लिंक चिपकाएँ या QR स्कैन करें। कुछ भी साझा होने से पहले कवच इसे जाँचता है।')}</p>
+      <label className="sr-only" htmlFor="req">{t('Request link', 'अनुरोध लिंक')}</label>
+      <input id="req" value={v} onChange={(e) => setV(e.target.value)} placeholder="openid4vp://?request_uri=…" className="w-full rounded-xl border border-line px-3" />
+      <button className="btn-ghost mt-2 w-full" disabled={!v}>{t('Check request', 'अनुरोध जाँचें')}</button>
+    </form>
+  );
+}
+
+const CAT: Record<string, [string, string]> = { 'hospital.pmjay': ['Ayushman-empanelled hospitals', 'आयुष्मान से जुड़े अस्पताल'], hospital: ['hospitals', 'अस्पताल'], bank: ['banks', 'बैंक'] };
+const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor', '✕'] } as const;
+
+function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
+  const { t, lang } = useLang();
+  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult } | null>(null);
+  const a = r.assessment;
+  const [tone, icon] = TONE[a.verdict];
+  const name = (lang === 'hi' ? r.registration?.name_hi : r.registration?.name) ?? r.request.client_metadata?.client_name ?? r.request.client_id;
+  const headline = C.explainVerdict(a, lang, name);
+  const reasons = a.findings.map((f) => C.explainFinding(f, lang));
+  const ob = r.onBehalf;
+  const cosign = ob?.bundle.chain.map((j) => C.decodeMandate(j)).find((m) => m.caveats.cosign)?.caveats.cosign;
+  const needPresence = !!ob && !!r.request.purpose.presence_required;
+  // Raksha asks: co-signatures from family, or the principal's own proof of life
+  const [askId, setAskId] = useState<{ cosign?: string; presence?: string }>({});
+  const [answers, setAnswers] = useState<{ cosign: string[]; presence: string[] }>({ cosign: [], presence: [] });
+  useEffect(() => {
+    if (!askId.cosign && !askId.presence) return;
+    const tick = async () => {
+      const c = askId.cosign ? (await ops.askStatus(askId.cosign)).answers : [];
+      const p = askId.presence ? (await ops.askStatus(askId.presence)).answers : [];
+      setAnswers({ cosign: c, presence: p });
+    };
+    tick(); const id = setInterval(tick, 2000);
+    return () => clearInterval(id);
+  }, [askId.cosign, askId.presence]);
+  const cosignReady = !cosign || answers.cosign.length >= cosign.threshold - (cosign.signers.includes(w.did) ? 1 : 0);
+  const presenceReady = !needPresence || answers.presence.length > 0;
+  const pairwise = !ob && r.held.find((h) => a.plan.some((p) => p.credentialId === h.id))?.pairwise;
+  useEffect(() => { speak([headline, ...reasons].join(' '), lang); return () => speechSynthesis?.cancel(); }, [headline]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <div className="fixed inset-0 z-20 grid place-items-end bg-ink/50 sm:place-items-center" role="dialog" aria-modal="true" aria-labelledby="kavach-h">
+      <div className={`max-h-[92dvh] w-full max-w-xl overflow-auto rounded-t-3xl border-t-8 bg-white p-6 sm:rounded-3xl border-${tone}`} data-verdict={a.verdict}>
+        <p className="label">Kavach · {t('consent check', 'सहमति जाँच')}</p>
+        <h2 id="kavach-h" className={`mt-1 flex items-start gap-3 text-2xl font-bold text-${tone}`}>
+          <span className={`grid size-10 shrink-0 place-items-center rounded-full bg-${tone} text-white`} aria-hidden>{icon}</span>{headline}
+        </h2>
+        <p className="mt-3 rounded-xl bg-[#f7f6fa] p-3"><span className="font-semibold">{name}</span> — {lang === 'hi' ? r.request.purpose?.text_hi : r.request.purpose?.text_en}</p>
+        {ob && <p className="mt-3 rounded-xl bg-violet-soft p-3" data-testid="on-behalf">{t(`You are acting for ${ob.bundle.principalName} under "${ob.mandate.label}".`, `आप ${ob.bundle.principalName} की ओर से "${ob.mandate.label}" के तहत काम कर रहे हैं।`)}</p>}
+        {pairwise && <p className="mt-3 rounded-xl bg-teal-soft p-3 text-sm text-teal">{t('Private copy: this verifier gets its own copy of your card, with a different key and ID. It cannot be matched with what other offices saw.', 'निजी प्रति: इस संस्था को आपके कार्ड की अलग प्रति मिलती है — अलग कुंजी और आईडी। इसे दूसरे कार्यालयों से मिलाया नहीं जा सकता।')}</p>}
+        {reasons.length > 0 && <ul className="mt-3 space-y-2">{reasons.map((x, i) => <li key={i} className={`rounded-xl bg-${tone}-soft p-3`}>{x}</li>)}</ul>}
+        {a.canShare && !done && (
+          <div className="mt-4">
+            <p className="font-semibold">{t('Only this will be shared:', 'केवल यह साझा होगा:')}</p>
+            <ul className="mt-2 flex flex-wrap gap-2">{a.plan.flatMap((p) => p.claims.map((cl) => <li key={p.vct + cl} className="chip bg-teal-soft text-teal">{C.claimLabel(p.vct, cl, lang)}</li>))}</ul>
+            <p className="mt-2 text-sm text-[#6b6780]">{t('Everything else on the card stays hidden — not even a hash of it is revealed.', 'कार्ड की बाकी जानकारी छिपी रहती है।')}</p>
+          </div>
+        )}
+        {a.canShare && !done && cosign && (
+          <div className="mt-4 rounded-xl border-2 border-haldi bg-haldi-soft p-3" data-testid="cosign-box">
+            <p className="font-semibold">{t(`Raksha: this needs ${cosign.threshold} of ${cosign.signers.length} family members to approve.`, `रक्षा: इसके लिए परिवार के ${cosign.signers.length} में से ${cosign.threshold} सदस्यों की स्वीकृति चाहिए।`)}</p>
+            {!askId.cosign
+              ? <button className="btn-primary mt-2 w-full" onClick={() => run('…', async () => { const q = await ops.ask(w, 'cosign', r); setAskId((x) => ({ ...x, cosign: q.id })); })}>{t('Ask family to co-sign', 'परिवार से सह-स्वीकृति माँगें')}</button>
+              : <p className="mt-1" role="status">{cosignReady ? t('✓ Approved by family.', '✓ परिवार ने स्वीकृति दी।') : t('Waiting for approval… (they have been notified)', 'स्वीकृति की प्रतीक्षा… (उन्हें सूचना भेजी गई)')}</p>}
+          </div>
+        )}
+        {a.canShare && !done && needPresence && (
+          <div className="mt-4 rounded-xl border-2 border-haldi bg-haldi-soft p-3" data-testid="presence-box">
+            <p className="font-semibold">{t(`Raksha: ${ob!.bundle.principalName} must confirm in person (proof of life). You can submit, but you cannot stand in for her.`, `रक्षा: ${ob!.bundle.principalName} को स्वयं पुष्टि करनी होगी (जीवन प्रमाण)। आप जमा कर सकते हैं, पर उनकी जगह नहीं ले सकते।`)}</p>
+            {!askId.presence
+              ? <button className="btn-primary mt-2 w-full" onClick={() => run('…', async () => { const q = await ops.ask(w, 'presence', r); setAskId((x) => ({ ...x, presence: q.id })); })}>{t(`Ask ${ob!.bundle.principalName} to confirm`, `${ob!.bundle.principalName} से पुष्टि माँगें`)}</button>
+              : <p className="mt-1" role="status">{presenceReady ? t('✓ She confirmed on her phone.', '✓ उन्होंने अपने फ़ोन पर पुष्टि की।') : t('Waiting for her to confirm on her phone…', 'उनके फ़ोन पर पुष्टि की प्रतीक्षा…')}</p>}
+          </div>
+        )}
+        {done && (
+          <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
+            {done.status === 'verified' ? t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।') : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
+            {done.offer ? t(' Your Ayushman card has been issued.', ' आपका आयुष्मान कार्ड जारी हो गया।') : ''}
+          </p>
+        )}
+        <div className="mt-5 flex gap-2">
+          <button className="btn-ghost" onClick={() => speak([headline, ...reasons].join(' '), lang)} aria-label={t('Read aloud', 'सुनें')}>🔊 {t('Listen', 'सुनें')}</button>
+          {a.canShare && !done && <button className="btn-primary flex-1" disabled={!cosignReady || !presenceReady}
+            onClick={() => run(t('Sharing…', 'साझा कर रहे हैं…'), async () => setDone(await ops.share(w, r, { approvals: answers.cosign, presence: answers.presence[0] })))}>{t('Share these', 'साझा करें')}</button>}
+          <button className={a.verdict === 'danger' ? 'btn-danger flex-1' : 'btn-ghost flex-1'} onClick={onClose}>{done ? t('Close', 'बंद करें') : a.verdict === 'danger' ? t('Block and close', 'ब्लॉक करें') : t('Decline', 'मना करें')}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FaceCheck({ onDone, label }: { onDone: () => Promise<void>; label: string }) {
+  const { t } = useLang();
+  const [phase, setPhase] = useState<'idle' | 'scan' | 'done'>('idle');
+  if (phase === 'done') return <span className="chip bg-teal text-white">✓ {t('Confirmed', 'पुष्टि हुई')}</span>;
+  return (
+    <button className="btn-primary mt-2" disabled={phase === 'scan'} onClick={async () => {
+      setPhase('scan');
+      await new Promise((res) => setTimeout(res, 1200)); // simulated face liveness (UIDAI FaceRD in production)
+      await onDone(); setPhase('done');
+    }}>{phase === 'scan' ? t('Checking face…', 'चेहरा जाँच रहे हैं…') : label}</button>
+  );
+}
+
+function Inbox({ w, run }: { w: W; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
+  const { t, lang } = useLang();
+  const [items, setItems] = useState<Awaited<ReturnType<typeof ops.inbox>>>([]);
+  const [handled, setHandled] = useState<string[]>(() => JSON.parse(localStorage.getItem(`handled:${w.profile}`) ?? '[]'));
+  const mark = (id: string) => { const n = [...handled, id]; setHandled(n); localStorage.setItem(`handled:${w.profile}`, JSON.stringify(n)); };
+  useEffect(() => {
+    let live = true;
+    const tick = () => ops.inbox(w).then((x) => live && setItems(x)).catch(() => {});
+    tick(); const id = setInterval(tick, 2500);
+    return () => { live = false; clearInterval(id); };
+  }, [w.did]); // eslint-disable-line react-hooks/exhaustive-deps
+  const vname = (d: Record<string, any>) => (lang === 'hi' ? d.verifier_hi : d.verifier) ?? d.verifier;
+  const toneOf = (k: string) => (k === 'mandate.revoked' || k.endsWith('declined') ? 'bg-sindoor-soft' : k.endsWith('requested') ? 'bg-haldi-soft' : k === 'mandate.activated' ? 'bg-violet-soft' : 'bg-teal-soft');
+  return (
+    <section className="card md:col-span-2" aria-live="polite">
+      <h2 className="text-lg font-bold">{t('Notifications', 'सूचनाएँ')}</h2>
+      {items.length === 0 && <p className="text-[#6b6780]">{t('Nothing yet. You are told every time someone uses a permission you gave.', 'अभी कुछ नहीं। आपकी दी अनुमति के हर उपयोग पर आपको बताया जाएगा।')}</p>}
+      <ul className="mt-2 space-y-2">
+        {[...items].reverse().map((m, i) => {
+          const d = m.data;
+          const open = d.ask && !handled.includes(d.ask);
+          return (
+            <li key={i} className={`rounded-xl p-3 ${toneOf(m.kind)}`} data-kind={m.kind}>
+              {m.kind === 'mandate.used' && <>{t(`${d.delegate} used your permission at`, `${d.delegate} ने आपकी अनुमति का उपयोग किया —`)} <b>{vname(d)}</b>{d.outcome?.booking && <> · {d.outcome.booking}</>}. <span className="text-sm">{t('Signed receipt attached.', 'हस्ताक्षरित रसीद संलग्न।')}</span></>}
+              {m.kind === 'mandate.revoked' && <>{t(`Permission "${d.label}" was revoked by the ${d.by}.`, `अनुमति "${d.label}" रद्द कर दी गई।`)}</>}
+              {m.kind === 'mandate.activated' && <>{t(`"${d.label}" is now ACTIVE — ${d.by}: ${d.basis}`, `"${d.label}" अब सक्रिय है — ${d.by}: ${d.basis}`)}</>}
+              {m.kind === 'cosign.requested' && (<>
+                <b>{t(`${d.from} wants to use "${d.label}" at ${vname(d)}`, `${d.from} "${d.label}" का उपयोग ${vname(d)} पर करना चाहते हैं`)}</b>
+                <span className="block">{lang === 'hi' ? d.purpose?.text_hi : d.purpose?.text_en}</span>
+                {!open && <span className="chip mt-2 bg-white">✓ {t('Answered', 'उत्तर दिया')}</span>}
+                {open && <div className="mt-2 flex gap-2">
+                  <button className="btn-primary" onClick={() => run(t('Signing approval…', 'स्वीकृति…'), async () => { await ops.approveCosign(w, d); mark(d.ask); })}>{t('Approve this one time', 'केवल इस बार स्वीकृति दें')}</button>
+                  <button className="btn-ghost" onClick={() => run('…', async () => { await ops.declineAsk(w, d.ask); mark(d.ask); })}>{t('Decline', 'मना करें')}</button>
+                </div>}
+              </>)}
+              {m.kind === 'presence.requested' && (<>
+                <b>{t(`${d.from} is submitting your ${d.purpose?.text_en ?? 'certificate'} at ${vname(d)}.`, `${d.from} ${vname(d)} पर आपका ${d.purpose?.text_hi ?? 'प्रमाण'} जमा कर रहे हैं।`)}</b>
+                <span className="block">{t('Only you can confirm you are alive and agree. Look at the camera.', 'केवल आप पुष्टि कर सकती हैं कि आप जीवित हैं और सहमत हैं। कैमरे की ओर देखें।')}</span>
+                {open ? <FaceCheck label={t("It's me — confirm", 'मैं ही हूँ — पुष्टि करें')} onDone={async () => { await run('…', async () => { await ops.confirmPresence(w, d); mark(d.ask); }); }} />
+                  : <span className="chip mt-2 bg-teal text-white">✓ {t('Confirmed', 'पुष्टि हुई')}</span>}
+              </>)}
+              {m.kind === 'cosign.declined' && <>{t(`A family member declined a co-sign request for "${d.label ?? ''}". If you did not expect this, revoke the permission.`, `परिवार के एक सदस्य ने "${d.label ?? ''}" की सह-स्वीकृति से मना किया। अगर आपको यह अपेक्षित नहीं था, तो अनुमति रद्द करें।`)}</>}
+              {m.kind === 'guardian.added' && <>{t(`You are now a recovery guardian (${d.threshold} of ${d.of} must agree to move this Aadhaar to a new phone).`, `अब आप रिकवरी अभिभावक हैं (नए फ़ोन पर आधार ले जाने के लिए ${d.of} में से ${d.threshold} की सहमति चाहिए)।`)}</>}
+              {m.kind === 'guardian.change_pending' && <b>{t(`Warning: someone using her old phone is replacing her guardians. It takes effect on ${new Date(d.effective_at).toLocaleDateString('en-IN')}. If she did not do this, start recovery now — you are still her guardian until then.`, `चेतावनी: उनके पुराने फ़ोन से कोई अभिभावक बदल रहा है। यह ${new Date(d.effective_at).toLocaleDateString('hi-IN')} से लागू होगा। अगर उन्होंने यह नहीं किया, अभी रिकवरी शुरू करें — तब तक आप ही अभिभावक हैं।`)}</b>}
+              {m.kind === 'recovery.completed' && <>{t('This phone\'s Aadhaar was moved to a new phone by your guardians. Every copy and permission letter on this phone is now cancelled.', 'आपके अभिभावकों ने इस फ़ोन का आधार नए फ़ोन पर ले जाया। इस फ़ोन की हर प्रति और अनुमति पत्र अब रद्द है।')}</>}
+              {m.kind === 'recovery.requested' && (<>
+                <b>{t(`${d.name} says she lost her phone and wants her Aadhaar on a new phone (key ${d.new_key_short}).`, `${d.name} का कहना है कि उनका फ़ोन खो गया है; वे नए फ़ोन (कुंजी ${d.new_key_short}) पर आधार चाहती हैं।`)}</b>
+                <span className="block">{t('Only approve if you spoke to her yourself and she reads you the same key. Approving cancels the old phone everywhere.', 'तभी स्वीकृति दें जब आपने ख़ुद उनसे बात की हो और वे यही कुंजी पढ़कर सुनाएँ। स्वीकृति से पुराना फ़ोन हर जगह रद्द हो जाएगा।')}</span>
+                {handled.includes('rec:' + d.rid) ? <span className="chip mt-2 bg-white">✓ {t('Approved', 'स्वीकृत')}</span> : (
+                  <button className="btn-primary mt-2" onClick={() => run(t('Signing recovery approval…', 'रिकवरी स्वीकृति…'), async () => { await ops.approveRecovery(w, d); mark('rec:' + d.rid); })}>{t('I spoke to her — approve', 'मैंने बात की — स्वीकृति दें')}</button>
+                )}
+              </>)}
+              {m.kind.endsWith('.answered') && <>{t('Your request was answered.', 'आपके अनुरोध का उत्तर मिला।')}</>}
+              <span className="block text-xs text-[#6b6780]">{new Date(m.ts).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN')}</span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+export function MandateCard({ m, from, to, status, children }: { m: C.MandatePayload; from: string; to: string; status?: { revoked: boolean; uses: number; max_uses: number; dormant?: boolean } | null; children?: React.ReactNode }) {
+  const { t, lang } = useLang();
+  const revoked = status?.revoked;
+  const tpl = m.template && ops.TEMPLATES[m.template as ops.TemplateId];
+  return (
+    <article className="stamp-paper" aria-label={t('Permission letter', 'अनुमति पत्र')}>
+      <div className="flex items-start gap-4 pt-2">
+        <div className="min-w-0 flex-1">
+          <p className="label">{t('Permission letter', 'अनुमति पत्र')} · Pratinidhi Mandate</p>
+          <h3 className="mt-1 text-xl font-bold">{tpl ? (lang === 'hi' ? tpl.hi : tpl.en) : m.label}</h3>
+          <p className="mt-1">{t('From', 'देने वाले')} <b>{from}</b> → <b>{to}</b> {m.delegate.kind === 'ai_agent' && <span className="chip bg-violet-soft text-violet">AI</span>}</p>
+          <ul className="mt-3 flex flex-wrap gap-1.5">
+            {Object.entries(m.scope.claims).flatMap(([vct, cl]) => cl.map((c) => <li key={vct + c} className="chip bg-white/80 text-sm">{C.claimLabel(vct, c, lang)}</li>))}
+          </ul>
+          <p className="mt-3 text-sm">
+            {t('Only at', 'केवल')} {m.scope.verifier_categories.map((c) => CAT[c]?.[lang === 'hi' ? 1 : 0] ?? c).join(', ')}{m.scope.states ? ` · ${m.scope.states.join(', ')}` : ''} · {t('until', 'तक')} {new Date(m.exp * 1000).toLocaleDateString(lang === 'hi' ? 'hi-IN' : 'en-IN')}
+            {' · '}{status ? `${status.uses}/${status.max_uses} ${t('uses', 'उपयोग')}` : `${m.caveats.max_uses} ${t('uses', 'उपयोग')}`}
+            {' · '}{m.caveats.can_redelegate ? t('may pass on (narrower only)', 'आगे दे सकते हैं (सीमित)') : t('cannot pass on', 'आगे नहीं दे सकते')}
+          </p>
+          {(m.caveats.cosign || m.caveats.activation) && (
+            <p className="mt-2 flex flex-wrap gap-1.5">
+              {m.caveats.cosign && <span className="chip bg-haldi-soft">{t(`Raksha: ${m.caveats.cosign.threshold} of ${m.caveats.cosign.signers.length} family must approve each use`, `रक्षा: हर उपयोग पर परिवार के ${m.caveats.cosign.signers.length} में से ${m.caveats.cosign.threshold} की स्वीकृति`)}</span>}
+              {m.caveats.activation && <span className={`chip ${status?.dormant === false ? 'bg-violet text-white' : 'bg-haldi-soft'}`} data-testid="dormancy">{status?.dormant === false ? t('Raksha: ACTIVE (incapacity confirmed)', 'रक्षा: सक्रिय (अक्षमता की पुष्टि)') : t('Raksha: sleeping — wakes only on a medical board certificate or 30 days without check-in', 'रक्षा: निष्क्रिय — केवल मेडिकल बोर्ड प्रमाण या 30 दिन तक हलचल न होने पर सक्रिय')}</span>}
+            </p>
+          )}
+          <p className="mt-1 font-mono text-xs text-[#6b6780]" title={m.jti}>#{m.jti.slice(-12)}</p>
+        </div>
+        <div className={`seal stamp-in ${revoked ? 'text-sindoor' : 'text-violet'}`} aria-label={revoked ? 'revoked' : 'active'}>
+          {revoked ? t('Revoked', 'रद्द') : t('Signed by holder key', 'धारक द्वारा हस्ताक्षरित')}
+        </div>
+      </div>
+      {children && <div className="mt-4 flex flex-wrap gap-2">{children}</div>}
+    </article>
+  );
+}
+
+function useStatus(jtis: string[]) {
+  const [s, setS] = useState<Record<string, Awaited<ReturnType<typeof ops.mandateStatus>> | null>>({});
+  const key = jtis.join(',');
+  useEffect(() => {
+    let live = true;
+    const tick = async () => {
+      const out: typeof s = {};
+      for (const j of jtis) out[j] = await ops.mandateStatus(j).catch(() => null);
+      if (live) setS(out);
+    };
+    tick(); const id = setInterval(tick, 3000);
+    return () => { live = false; clearInterval(id); };
+  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  return s;
+}
+
+function Permissions({ w, profile, run, busy }: { w: W; profile: string; run: (l: string, f: () => Promise<unknown>) => Promise<void>; busy: boolean }) {
+  const { t } = useLang();
+  const status = useStatus([...w.given.map((g) => g.payload.jti), ...w.held.map((h) => h.jti)]);
+  const [link, setLink] = useState('');
+  const [tpl, setTpl] = useState<ops.TemplateId>('eye');
+  const [uses, setUses] = useState(3);
+  const [days, setDays] = useState(30);
+  const [agentOk, setAgentOk] = useState(true);
+  const son = contact('ravi');
+  const hasAadhaar = w.credentials.some((c) => c.vct === C.VCT.AADHAAR);
+
+  return (
+    <div className="space-y-6">
+      {profile === 'kamla' && (
+        <section className="card">
+          <h2 className="text-xl font-bold">{t('Give a permission letter', 'अनुमति पत्र दें')}</h2>
+          <p className="text-[#4b4760]">{t('Like a stamp-paper authority letter — but it can only show what you tick, only where you allow, and you can tear it up any time.', 'स्टाम्प पेपर वाले अधिकार पत्र जैसा — पर यह केवल वही दिखाता है जो आप चुनें, केवल वहीं जहाँ आप अनुमति दें, और आप इसे कभी भी रद्द कर सकती हैं।')}</p>
+          {!hasAadhaar && <p className="mt-2 text-haldi">{t('Download your Aadhaar VC first.', 'पहले अपना आधार VC डाउनलोड करें।')}</p>}
+          {!son && <p className="mt-2 text-haldi">{t("Ravi's wallet has not been opened yet — open it once so his contact card is available.", 'रवि का वॉलेट अभी नहीं खुला — एक बार खोलें ताकि उनका संपर्क कार्ड मिले।')}</p>}
+          <fieldset className="mt-4 grid gap-2">
+            <legend className="font-semibold">{t('For what?', 'किसलिए?')}</legend>
+            {(Object.keys(ops.TEMPLATES) as ops.TemplateId[]).map((id) => (
+              <label key={id} className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 ${tpl === id ? 'border-violet bg-violet-soft' : 'border-line'}`}>
+                <input type="radio" name="tpl" className="size-5 min-h-0" checked={tpl === id} onChange={() => setTpl(id)} />
+                {t(ops.TEMPLATES[id].en, ops.TEMPLATES[id].hi)}
+              </label>
+            ))}
+          </fieldset>
+          <div className="mt-3 grid gap-3 sm:grid-cols-3">
+            <label>{t('Times it can be used', 'कितनी बार')}<input type="number" min={1} max={10} value={uses} onChange={(e) => setUses(+e.target.value)} className="w-full rounded-xl border border-line px-3" /></label>
+            <label>{t('Valid for (days)', 'कितने दिन')}<input type="number" min={1} max={365} value={days} onChange={(e) => setDays(+e.target.value)} className="w-full rounded-xl border border-line px-3" /></label>
+            <label className="flex items-center gap-2 pt-6"><input type="checkbox" className="size-5 min-h-0" checked={agentOk} onChange={(e) => setAgentOk(e.target.checked)} />{t('Ravi may use an AI helper', 'रवि AI सहायक का उपयोग कर सकते हैं')}</label>
+          </div>
+          <button className="btn-primary mt-4 w-full" disabled={busy || !son || !hasAadhaar}
+            onClick={() => run(t('Signing permission letter…', 'अनुमति पत्र पर हस्ताक्षर…'), async () => {
+              const daughter = contact('meena');
+              const r = await ops.grant(w, { ...son!, kind: 'human' }, tpl, { max_uses: uses, can_redelegate: agentOk, max_depth: 2, allow_agents: agentOk }, days, daughter ? [daughter.did] : []);
+              setLink(r.link ?? '');
+            })}>
+            {t('Sign & send to Ravi', 'हस्ताक्षर करें और रवि को भेजें')}
+          </button>
+          {link && (
+            <div className="mt-3 rounded-xl bg-teal-soft p-3">
+              <p className="font-semibold text-teal">{t('Sealed and sent. Share this link with Ravi (end-to-end encrypted):', 'सील करके भेजा गया। यह लिंक रवि को भेजें (एंड-टू-एंड एन्क्रिप्टेड):')}</p>
+              <a className="break-all text-violet underline" href={link} data-testid="drop-link">{t("Open in Ravi's wallet", 'रवि के वॉलेट में खोलें')}</a>
+            </div>
+          )}
+        </section>
+      )}
+
+      {w.given.length > 0 && <h2 className="text-xl font-bold">{t('Permissions you gave', 'आपकी दी अनुमतियाँ')}</h2>}
+      {w.given.map((g) => (
+        <MandateCard key={g.payload.jti} m={g.payload} from={w.name} to={g.toName} status={status[g.payload.jti]}>
+          {!status[g.payload.jti]?.revoked && (
+            <button className="btn-danger" disabled={busy} onClick={() => run(t('Revoking…', 'रद्द कर रहे हैं…'), async () => {
+              const r = await ops.revoke(w, g.payload.jti);
+              alert(t(`Revoked. ${r.cascaded_to} permission(s) given onward were cancelled too.`, `रद्द किया। आगे दी गई ${r.cascaded_to} अनुमति भी रद्द हुई।`));
+            })}>{t('Revoke now', 'अभी रद्द करें')}</button>
+          )}
+        </MandateCard>
+      ))}
+
+      {w.held.length > 0 && <h2 className="text-xl font-bold">{t('Permissions you hold', 'आपके पास अनुमतियाँ')}</h2>}
+      {w.held.map((h) => {
+        const m = C.decodeMandate(h.bundle.chain[h.bundle.chain.length - 1]!);
+        const st = status[h.jti];
+        const passedOn = w.given.some((g) => g.parentJti === h.jti);
+        return (
+          <MandateCard key={h.jti} m={m} from={h.bundle.from.name} to={w.name} status={st}>
+            <span className="chip bg-white">{t('on behalf of', 'की ओर से')} {h.bundle.principalName}</span>
+            {m.caveats.can_redelegate && m.caveats.allow_agents && !st?.revoked && !passedOn && (
+              <button className="btn-primary" disabled={busy} onClick={() => run(t('Handing to Sahayak AI…', 'सहायक AI को दे रहे हैं…'), async () => {
+                const agent = await fetch('/api/agent').then((r) => r.json());
+                const narrowed = Object.fromEntries(Object.entries(m.scope.claims).map(([v, cl]) => [v, cl.filter((c) => c !== 'ResidentImage')]));
+                await ops.redelegate(w, h, agent.did, narrowed, 1, 7);
+              })}>{t('Let Sahayak AI book it (1 use, 7 days, no photo)', 'सहायक AI को बुक करने दें (1 बार, 7 दिन, फ़ोटो नहीं)')}</button>
+            )}
+            {passedOn && <span className="chip bg-violet-soft text-violet">{t('Handed to Sahayak AI', 'सहायक AI को दिया गया')}</span>}
+          </MandateCard>
+        );
+      })}
+      {w.given.length === 0 && w.held.length === 0 && profile !== 'kamla' && <p className="card text-[#6b6780]">{t('No permission letters yet. When Amma sends one, open her link here.', 'अभी कोई अनुमति पत्र नहीं। जब अम्मा भेजें, तो उनका लिंक यहाँ खोलें।')}</p>}
+    </div>
+  );
+}
+
+function History({ w }: { w: W }) {
+  const { t, lang } = useLang();
+  const [ok, setOk] = useState<null | boolean>(null);
+  useEffect(() => { C.verifyLedger(w.ledger).then((r) => setOk(r.ok)); }, [w.ledger]);
+  return (
+    <div className="space-y-4">
+      <p className={`chip ${ok ? 'bg-teal-soft text-teal' : 'bg-haldi-soft'}`}>{ok ? t('History is intact (hash-chained, tamper-evident)', 'इतिहास सुरक्षित है (हैश-श्रृंखला)') : '…'}</p>
+      {w.receipts.length > 0 && (
+        <section className="card">
+          <h2 className="text-lg font-bold">{t('Consent receipts (signed by the verifier)', 'सहमति रसीदें (सत्यापनकर्ता द्वारा हस्ताक्षरित)')}</h2>
+          <ul className="mt-2 space-y-2">{w.receipts.map((r) => { const p = C.peekReceipt(r); return (
+            <li key={p.jti} className="rounded-xl border border-line p-3">
+              <b>{p.verifier_name}</b> · {lang === 'hi' ? p.purpose.text_hi : p.purpose.text_en}
+              <span className="block text-sm">{t('Received', 'प्राप्त')}: {p.data.map((d) => d.claims.map((c) => C.claimLabel(d.vct, c, lang)).join(', ')).join(' + ')} · {t('kept for', 'रखा जाएगा')} {p.retention.days} {t('days', 'दिन')} · {t('grievance', 'शिकायत')}: {p.grievance}</span>
+            </li>); })}</ul>
+        </section>
+      )}
+      <ol className="card space-y-2">
+        {[...w.ledger].reverse().map((e) => (
+          <li key={e.seq} className="flex flex-wrap items-baseline gap-2 border-b border-line pb-2 last:border-0">
+            <span className="chip bg-violet-soft text-violet">{e.kind}</span>
+            <span className="text-sm">{Object.entries(e.data).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : String(v)}`).join(' · ')}</span>
+            <Hash v={e.hash} />
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function Guardians({ w, run }: { w: W; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
+  const { t } = useLang();
+  const people = (['ravi', 'meena'] as const).map((p) => contact(p)).filter((x): x is { name: string; did: string } => !!x);
+  if (w.guardians) return (
+    <section className="card border-teal" data-testid="guardians">
+      <h2 className="text-lg font-bold">{t('Family guardians', 'पारिवारिक अभिभावक')} ✓</h2>
+      <p className="text-[#4b4760]">{t(`If this phone is lost or stolen, ${w.guardians.threshold} of your ${w.guardians.dids.length} guardians together can move your Aadhaar to a new phone. One alone cannot.`, `यह फ़ोन खोने या चोरी होने पर आपके ${w.guardians.dids.length} में से ${w.guardians.threshold} अभिभावक मिलकर आपका आधार नए फ़ोन पर ले जा सकते हैं। अकेला कोई नहीं।`)}</p>
+    </section>
+  );
+  return (
+    <section className="card" data-testid="guardians">
+      <h2 className="text-lg font-bold">{t('If your phone is lost or stolen', 'अगर फ़ोन खो जाए या चोरी हो जाए')}</h2>
+      <p className="my-2 text-[#4b4760]">{t('Choose family who together can move your Aadhaar to a new phone and cancel the old one. No OTP to a stolen SIM.', 'ऐसे परिवारजन चुनें जो मिलकर आपका आधार नए फ़ोन पर ले जा सकें और पुराना रद्द कर सकें। चोरी हुए सिम पर OTP नहीं।')}</p>
+      <p className="text-sm">{people.map((x) => x.name).join(' + ') || t('Open Ravi\'s and Meena\'s wallets once first.', 'पहले रवि और मीना के वॉलेट एक बार खोलें।')}</p>
+      <button className="btn-primary mt-2 w-full" disabled={people.length < 2} onClick={() => run(t('Signing guardian list…', 'अभिभावक सूची…'), () => ops.setGuardians(w, people.map((x) => x.did), 2))}>
+        {t('Make them my guardians (both must agree)', 'इन्हें अभिभावक बनाएँ (दोनों की सहमति ज़रूरी)')}
+      </button>
+    </section>
+  );
+}
+
+function RecoveryWait({ w, onDone }: { w: W; onDone: () => Promise<void> }) {
+  const { t } = useLang();
+  const [st, setSt] = useState<{ approvals: number; threshold: number } | null>(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    let live = true;
+    const tick = async () => {
+      try { const r = await ops.pollRecovery(w); if (!live) return; if (r) setSt(r); if (!w.recovery) await onDone(); } catch (e) { if (live) setErr(e instanceof Error ? e.message : String(e)); }
+    };
+    tick(); const id = setInterval(tick, 2000);
+    return () => { live = false; clearInterval(id); };
+  }, [w.recovery?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <section className="card border-haldi bg-haldi-soft" data-testid="recovery-wait">
+      <h2 className="text-xl font-bold">{t('Waiting for your guardians', 'अभिभावकों की प्रतीक्षा')}</h2>
+      <p className="my-2">{t('Call them and read out this phone\'s key:', 'उन्हें फ़ोन करें और इस फ़ोन की कुंजी पढ़कर सुनाएँ:')} <Hash v={w.did} n={20} /></p>
+      <p className="text-2xl font-bold" data-testid="recovery-count">{st ? `${st.approvals} / ${st.threshold}` : '…'} {t('approved', 'स्वीकृत')}</p>
+      {err && <p className="text-sindoor">{err}</p>}
+    </section>
+  );
+}
+
+function OfflineSheet({ w, o, onClose }: { w: W; o: ops.OfflineLoaded; onClose: () => void }) {
+  const { t, lang } = useLang();
+  const [code, setCode] = useState('');
+  const [img, setImg] = useState('');
+  const claims = o.request.dcql_query.credentials[0]!.claims.map((c) => c.path[0]!);
+  return (
+    <div role="dialog" aria-label={t('Offline request', 'ऑफ़लाइन अनुरोध')} className="fixed inset-0 z-20 grid place-items-center bg-black/40 p-4">
+      <div className="card max-h-[90vh] w-full max-w-lg overflow-auto">
+        <p className="chip mb-2 bg-violet-soft">📵 {t('No network needed', 'नेटवर्क ज़रूरी नहीं')}</p>
+        <h2 className="text-xl font-bold">{lang === 'hi' ? o.shop.name_hi : o.shop.name}</h2>
+        <p className="text-teal">✓ {t('Shop device certified by a registered shop (checked on this phone)', 'दुकान का उपकरण पंजीकृत दुकान द्वारा प्रमाणित (इसी फ़ोन पर जाँचा गया)')}</p>
+        <p className="my-2">{lang === 'hi' ? o.request.purpose.text_hi : o.request.purpose.text_en}</p>
+        <p>{t('Shares only:', 'केवल साझा होगा:')} <b>{claims.map((c) => C.claimLabel(C.VCT.AADHAAR, c, lang)).join(', ')}</b>{o.held.pairwise && <> · {t('a private copy just for this shop', 'केवल इस दुकान के लिए निजी प्रति')}</>}</p>
+        {!code ? (
+          <div className="mt-4 flex gap-2">
+            <button className="btn-primary flex-1" onClick={async () => { const c = await ops.shareOffline(w, o); setCode(c); setImg(await QRCode.toDataURL(c, { errorCorrectionLevel: 'L', margin: 1 }).catch(() => '')); }}>{t('Share these', 'यह साझा करें')}</button>
+            <button className="btn-ghost" onClick={onClose}>{t('Cancel', 'रद्द करें')}</button>
+          </div>
+        ) : (
+          <div className="mt-4">
+            <p className="font-bold">{t('Show this QR to the shopkeeper', 'यह QR दुकानदार को दिखाएँ')}</p>
+            {img && <img src={img} alt={t('Response QR code', 'उत्तर QR कोड')} className="mx-auto my-2 w-64" />}
+            <textarea readOnly data-testid="offline-response" value={code} className="h-20 w-full rounded-xl border border-line p-2 font-mono text-xs" />
+            <p className="text-sm text-[#6b6780]">{code.length} {t('characters — fits one QR code', 'अक्षर — एक QR कोड में')}</p>
+            <button className="btn-ghost mt-2 w-full" onClick={onClose}>{t('Done', 'हो गया')}</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -34,6 +34,8 @@ export interface RequestPurpose {
   code: string;
   text_en: string;
   text_hi: string;
+  /** Raksha: the principal must personally sign (proof of life), even when a delegate presents. */
+  presence_required?: boolean;
 }
 
 export interface RequestObject {
@@ -190,6 +192,9 @@ export interface PresentArgs {
   now: Date;
   /** Present on someone's behalf: the mandate chain root → this delegate. */
   chain?: string[];
+  /** Raksha: co-signer approvals and the principal's presence proof, carried in the KB-JWT. */
+  approvals?: string[];
+  presence?: string;
 }
 
 export type VpToken = Record<string, string[]>;
@@ -204,7 +209,9 @@ export async function buildVpToken(args: PresentArgs): Promise<VpToken> {
       aud: args.request.client_id,
       nonce: args.request.nonce,
       now: args.now,
-      extra: args.chain ? { pratinidhi: { chain: args.chain } } : undefined,
+      extra: args.chain || args.presence
+        ? { pratinidhi: { ...(args.chain ? { chain: args.chain } : {}), ...(args.approvals?.length ? { approvals: args.approvals } : {}), ...(args.presence ? { presence: args.presence } : {}) } }
+        : undefined,
     });
     vp[s.queryId] = [withKb];
   }

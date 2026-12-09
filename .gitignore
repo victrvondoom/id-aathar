@@ -10,3 +10,5 @@ e2e/artifacts/
 coverage/
 .DS_Store
 .vite/
+test-results/
+playwright-report/

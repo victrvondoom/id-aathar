@@ -6,6 +6,7 @@
  *
  * Redelegation can only narrow the scope (object-capability attenuation, as in UCAN / ERC-7710 caveats).
  */
+import { validateActivation, validateCosign, type ActivationRule, type CosignRule } from './raksha';
 import type { JWK } from 'jose';
 import { VCT } from './catalog';
 import { epochSeconds, randomId } from './encoding';
@@ -35,6 +36,10 @@ export interface MandateCaveats {
   max_depth: number;
   /** May an AI agent act under this mandate (directly or via redelegation)? */
   allow_agents: boolean;
+  /** Raksha: every use needs M-of-N family approvals. */
+  cosign?: CosignRule;
+  /** Raksha: dormant until incapacity is attested (or the principal stops checking in). */
+  activation?: ActivationRule;
 }
 
 export interface MandateDelegate {
@@ -113,6 +118,8 @@ function validateShape(scope: MandateScope, caveats: MandateCaveats) {
   }
   if (!scope.purposes?.length) throw new ProtocolError('mandate.scope_empty', 'A mandate needs at least one purpose');
   if (!scope.verifier_categories?.length) throw new ProtocolError('mandate.scope_empty', 'A mandate needs at least one verifier category');
+  validateCosign(caveats.cosign);
+  validateActivation(caveats.activation);
   if (!Number.isInteger(caveats.max_uses) || caveats.max_uses < 1 || caveats.max_uses > 100) {
     throw new ProtocolError('mandate.caveat_invalid', 'max_uses must be 1..100');
   }
@@ -176,6 +183,18 @@ export async function verifyMandateJwt(jwt: string, now: Date): Promise<MandateP
     errorPrefix: 'mandate',
   });
   if (payload.vct !== VCT.MANDATE) throw new ProtocolError('mandate.vct_invalid');
+  // Re-check shape on every link, not only at issuance: a delegate can hand-sign a malformed child.
+  validateShape(payload.scope, payload.caveats);
+  if (typeof payload.caveats.can_redelegate !== 'boolean' || typeof payload.caveats.allow_agents !== 'boolean') {
+    throw new ProtocolError('mandate.caveat_invalid', 'can_redelegate and allow_agents must be booleans');
+  }
+  if (!Array.isArray(payload.scope.purposes) || !Array.isArray(payload.scope.verifier_categories) || (payload.scope.states && !Array.isArray(payload.scope.states))) {
+    throw new ProtocolError('mandate.scope_invalid', 'Scope fields must be arrays');
+  }
+  if (!Number.isInteger(payload.depth) || payload.depth < 1 || payload.depth > payload.caveats.max_depth) {
+    throw new ProtocolError('mandate.depth_exceeded', 'Mandate depth is invalid or exceeds max_depth');
+  }
+  if (typeof payload.exp !== 'number') throw new ProtocolError('mandate.no_expiry', 'Mandates must expire');
   if (!(await sameKey(payload.cnf.jwk, jwkFromDid(payload.sub)))) throw new ProtocolError('mandate.cnf_mismatch', 'Delegate key does not match subject');
   return payload;
 }
