@@ -8,6 +8,8 @@ import { isProtocolError, ProtocolError } from './errors';
 import { thumbprint } from './keys';
 import { verifyMandateChain, type MandateDelegate, type MandatePayload } from './mandate';
 import type { RequestObject, VpToken } from './oid4vp';
+import { meetsAssurance } from './oid4vp';
+import { VCT } from './catalog';
 import { peekJwt } from './jwt';
 import { splitSdJwt, verifyKeyBinding, verifySdJwt } from './sdjwt';
 import { verifyApprovals, verifyPresence } from './raksha';
@@ -108,6 +110,10 @@ export async function verifyPresentation(
       if (env.credentialActive && v.payload.status) {
         if (!(await env.credentialActive(v.payload.status))) throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
         pass('credential_status', `${q.id}: active`);
+      }
+      if (request.purpose.min_assurance && vct === VCT.AADHAAR) {
+        if (!meetsAssurance(v.payload.assurance, request.purpose.min_assurance)) throw new ProtocolError('vp.assurance_insufficient', `${q.id}: needs ${request.purpose.min_assurance} assurance, credential is ${String(v.payload.assurance ?? 'unstated')}`);
+        pass('assurance', `${q.id}: ${String(v.payload.assurance)} ≥ ${request.purpose.min_assurance}`);
       }
 
       if (!requiredClaimsSatisfied(q, v.disclosedNames)) throw new ProtocolError('vp.claims_missing', `${q.id}: requested claims not disclosed`);

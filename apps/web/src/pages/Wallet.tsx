@@ -66,7 +66,10 @@ export function WalletPage() {
       {busy && <p role="status" className="card mb-4 border-violet bg-violet-soft">{busy}</p>}
       {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor">{error}</p>}
       {notice && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{notice}</p>}
-      {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} />}
+      {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} onUpgrade={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), async () => {
+        await ops.getAadhaar(w, p.resident);
+        setPending(await ops.loadRequest(w, `${new URL(pending.request.response_uri).origin}/api/ovse/requests/${pending.rid}/object`));
+      })} />}
       {offline && <OfflineSheet w={w} o={offline} onClose={() => setOffline(null)} />}
 
       <nav className="mb-5 flex gap-2" aria-label={t('Wallet sections', 'वॉलेट भाग')}>
@@ -124,7 +127,9 @@ function AadhaarCard({ sdJwt }: { sdJwt: string }) {
   const c = useClaims(sdJwt);
   const { t } = useLang();
   if (!c) return null;
-  const ev = (C.peekJwt<{ evidence?: Array<Record<string, unknown>> }>(C.splitSdJwt(sdJwt).jwt, 'vc').payload.evidence ?? [])[0];
+  const head = C.peekJwt<{ evidence?: Array<Record<string, unknown>>; assurance?: string }>(C.splitSdJwt(sdJwt).jwt, 'vc').payload;
+  const ev = (head.evidence ?? []).find((e) => e.type === 'aadhaar_secure_qr');
+  const asr = head.assurance;
   return (
     <article className="card overflow-hidden p-0" aria-label="Aadhaar Verifiable Credential">
       <div className="flex items-center justify-between bg-gradient-to-r from-[#f4a259] via-white to-[#5aa469] px-5 py-2 text-sm font-semibold">
@@ -138,6 +143,7 @@ function AadhaarCard({ sdJwt }: { sdJwt: string }) {
           <p className="mt-1">{t('DOB', 'जन्मतिथि')}: {String(c.Dob)} · {String(c.Gender)}</p>
           <p>{String(c.District)}, {String(c.State)}</p>
           <p className="font-mono text-sm">{String(c.MaskedUID)}</p>
+          {asr && <p className={`chip mt-1 text-xs ${asr === 'high' ? 'bg-teal-soft text-teal' : 'bg-haldi-soft'}`} data-testid="vc-assurance">{asr === 'high' ? t('High assurance · face verified', 'उच्च आश्वासन · चेहरा सत्यापित') : t('Substantial assurance · Secure QR + mobile', 'मध्यम आश्वासन · सिक्योर QR + मोबाइल')}</p>}
         </div>
       </div>
       {ev && <p className="border-t border-line px-5 py-2 text-sm" data-testid="vc-source">▦ {t('Created from your Aadhaar Secure QR', 'आपके आधार सिक्योर QR से बना')} · {String(ev.signer)}</p>}
@@ -177,7 +183,7 @@ function PasteRequest({ onLoad }: { onLoad: (uri: string) => void }) {
 const CAT: Record<string, [string, string]> = { 'hospital.pmjay': ['Ayushman-empanelled hospitals', 'आयुष्मान से जुड़े अस्पताल'], hospital: ['hospitals', 'अस्पताल'], bank: ['banks', 'बैंक'] };
 const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor', '✕'] } as const;
 
-function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
+function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void>; onUpgrade?: () => void }) {
   const { t, lang } = useLang();
   const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult } | null>(null);
   const a = r.assessment;
@@ -217,6 +223,9 @@ function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onCl
         {ob && <p className="mt-3 rounded-xl bg-violet-soft p-3" data-testid="on-behalf">{t(`You are acting for ${ob.bundle.principalName} under "${ob.mandate.label}".`, `आप ${ob.bundle.principalName} की ओर से "${ob.mandate.label}" के तहत काम कर रहे हैं।`)}</p>}
         {pairwise && <p className="mt-3 rounded-xl bg-teal-soft p-3 text-sm text-teal">{t('Private copy: this verifier gets its own copy of your card, with a different key and ID. It cannot be matched with what other offices saw.', 'निजी प्रति: इस संस्था को आपके कार्ड की अलग प्रति मिलती है — अलग कुंजी और आईडी। इसे दूसरे कार्यालयों से मिलाया नहीं जा सकता।')}</p>}
         {reasons.length > 0 && <ul className="mt-3 space-y-2">{reasons.map((x, i) => <li key={i} className={`rounded-xl bg-${tone}-soft p-3`}>{x}</li>)}</ul>}
+        {!ob && onUpgrade && a.findings.some((f) => f.code === 'credential.assurance_low') && (
+          <button className="btn-primary mt-3 w-full" onClick={onUpgrade}>{t('Upgrade with face check', 'चेहरा सत्यापन से अपग्रेड करें')}</button>
+        )}
         {a.canShare && !done && (
           <div className="mt-4">
             <p className="font-semibold">{t('Only this will be shared:', 'केवल यह साझा होगा:')}</p>

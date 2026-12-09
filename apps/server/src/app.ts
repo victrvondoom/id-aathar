@@ -17,7 +17,7 @@ type Session = {
   id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
   result?: C.VerificationResult; receipt?: string; offer?: string; createdAt: number; meta?: Record<string, string>;
 };
-type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string; evidence?: Record<string, unknown> };
+type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string; evidence?: Record<string, unknown>; assurance?: C.Assurance };
 type Recovery = { id: string; residentId: string; holder: string; newDid: string; newTp: string; approvals: string[]; status: 'pending' | 'approved'; offer?: string; createdAt: number; deactivated?: number };
 type MandateRec = { jwt: string; payload: C.MandatePayload; revoked: boolean; revokedBy?: string; uses: number; consumed: Set<string>; registeredAt: number; activation?: { by: string; basis: string; at: string } };
 type Ask = { id: string; kind: 'cosign' | 'presence'; rid: string; mandate?: string; to: string[]; from: string; answers: Record<string, string>; createdAt: number };
@@ -105,6 +105,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   ];
   /** Purposes where the holder must personally sign even when a nominee submits (proof of life). */
   const PRESENCE_PURPOSES = new Set(['pension.life_certificate']);
+  /** Bank KYC and high-value withdrawals need a face-authenticated Aadhaar VC; a Secure-QR VC is not enough. */
+  const HIGH_ASSURANCE_PURPOSES = new Set(['banking.document_collection', 'banking.high_value_withdrawal']);
   const ovseKey = { 'ovse:drishti-eye-hospital': keys.ovse.hospital, 'ovse:aravali-kisan-bank': keys.ovse.bank, 'ovse:nha-enrolment': keys.ovse.nha, 'ovse:rj-pension-office': keys.ovse.pension, 'ovse:fps-jhunjhunu-112': keys.ovse.fps, 'ovse:jhunjhunu-medical-board': keys.ovse.board } as Record<string, C.SigningKey>;
   const agentDid = C.didFromJwk(keys.agent.publicJwk);
   const registry: C.RegistrySnapshot = {
@@ -193,7 +195,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const { jwt, request } = await C.createRequestObject({
       key: key.privateKey, kid: key.kid, clientId: reg.id, clientName: reg.name, category: reg.categories, state: reg.state,
       responseUri: `${base}/api/ovse/requests/${id}/response`, dcql: { credentials },
-      purpose: { code: purposeCode, text_en: en, text_hi: hi, ...(PRESENCE_PURPOSES.has(purposeCode) ? { presence_required: true } : {}) }, now: now(),
+      purpose: { code: purposeCode, text_en: en, text_hi: hi, ...(PRESENCE_PURPOSES.has(purposeCode) ? { presence_required: true } : {}), ...(HIGH_ASSURANCE_PURPOSES.has(purposeCode) ? { min_assurance: 'high' as const } : {}) }, now: now(),
     });
     sessions.set(id, { id, ovse: ovseId, jwt, request, status: 'pending', createdAt: Date.now(), meta });
     return { id, request_uri: `${base}/api/ovse/requests/${id}/object`, link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(`${base}/api/ovse/requests/${id}/object`)}` };
@@ -315,7 +317,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const r = RESIDENTS.find((x) => x.id === residentId);
     if (!r) throw new C.ProtocolError('issuer.resident_unknown', 'Unknown demo resident');
     const code = C.randomId(12);
-    offers.set(code, { code, issuer: 'uidai', claims: r.claims(now()), residentId: r.id });
+    offers.set(code, { code, issuer: 'uidai', claims: r.claims(now()), residentId: r.id, assurance: 'high', evidence: { type: 'face_auth', simulated: true } });
     return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
   });
   // Secure QR bridge: a resident scans the UIDAI-signed QR on their own e-Aadhaar / PVC card. The wallet verifies it
@@ -335,7 +337,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const code = C.randomId(12);
     const hash = C.toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', C.utf8(ref)))).slice(0, 16);
     offers.set(code, {
-      code, issuer: 'uidai', claims: claimsFromSecureQr(d, now()), residentId: `sqr:${hash}`,
+      code, issuer: 'uidai', claims: claimsFromSecureQr(d, now()), residentId: `sqr:${hash}`, assurance: 'substantial',
       evidence: { type: 'aadhaar_secure_qr', signer: d.signer.name, simulated: d.signer.simulated, qr_generated_at: d.generatedAt, holder_check: 'registered_mobile' },
     });
     return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
@@ -390,7 +392,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       issued.set(idx, { active: true, residentId: o.residentId, holderTp: await C.thumbprint(holderJwk) });
       const { token: credential } = await C.issueSdJwt({
         key: k.privateKey, kid: k.kid,
-        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } }, ...(o.evidence ? { evidence: [o.evidence] } : {}) },
+        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } }, ...(o.evidence ? { evidence: [o.evidence] } : {}), ...(o.issuer === 'uidai' ? { assurance: o.assurance ?? 'high' } : {}) },
         sdClaims: o.claims, now: now(), ttlSeconds: 365 * 86400,
       });
       credentials.push({ credential });
@@ -784,7 +786,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     mandates: [...mandates].map(([k, m]) => [k, { ...m, consumed: [...m.consumed] }]),
     log: { leaves: logLeaves.map((l) => C.b64u.encode(l)), events: logEvents },
     lastSeen: [...lastSeen], guardianSets: [...guardianSets], recoveries: [...recoveries],
-    inbox: [...inbox], offers: [...offers].filter(([, o]) => !o.used),
+    inbox: [...inbox], offers: [...offers].filter(([, o]) => !o.used), qrFails: [...qrFails],
   });
   let saving: Promise<void> | null = null, dirty = false;
   async function flush() {
@@ -812,6 +814,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       for (const [k, v] of j.recoveries) recoveries.set(k, v);
       for (const [k, v] of j.inbox) inbox.set(k, v);
       for (const [k, v] of j.offers) offers.set(k, v);
+      for (const [k, v] of j.qrFails ?? []) qrFails.set(k, v);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not read ${stateFile}: ${(e as Error).message}`);
     }

@@ -36,6 +36,13 @@ export interface RequestPurpose {
   text_hi: string;
   /** Raksha: the principal must personally sign (proof of life), even when a delegate presents. */
   presence_required?: boolean;
+  /** Minimum identity assurance of the Aadhaar VC (how strongly the holder was checked at issuance). */
+  min_assurance?: Assurance;
+}
+export type Assurance = 'substantial' | 'high';
+export const ASSURANCE_RANK: Record<string, number> = { substantial: 1, high: 2 };
+export function meetsAssurance(have: unknown, need: Assurance | undefined): boolean {
+  return !need || (ASSURANCE_RANK[String(have)] ?? 0) >= ASSURANCE_RANK[need]!;
 }
 
 export interface RequestObject {

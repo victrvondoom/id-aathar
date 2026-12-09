@@ -5,10 +5,12 @@
  * Deterministic: the same request always yields the same findings. An LLM may only re-word the
  * explanation; it never decides what is shared.
  */
-import { claimInfo, claimLabel, purposeLabel, type Lang } from './catalog';
+import { claimInfo, claimLabel, purposeLabel, VCT, type Lang } from './catalog';
 import type { MandateScope } from './mandate';
-import { matchDcql, type HeldCredential, type QueryMatch, type RequestObject, type RequestTrust } from './oid4vp';
+import { matchDcql, meetsAssurance, type HeldCredential, type QueryMatch, type RequestObject, type RequestTrust } from './oid4vp';
 import type { OvseRegistration } from './registry-types';
+import { peekJwt } from './jwt';
+import { splitSdJwt } from './sdjwt';
 
 export type Severity = 'info' | 'caution' | 'danger';
 export type Verdict = 'safe' | 'caution' | 'danger';
@@ -108,6 +110,16 @@ export async function assessRequest(input: KavachInput): Promise<KavachAssessmen
     }
     const sensitive = chosen.claims.filter((c) => claimInfo(m.vct, c)?.sensitivity === 'high');
     if (sensitive.length) f.push({ code: 'claims.sensitive', severity: 'caution', params: { vct: m.vct, claims: sensitive } });
+    const need = request.purpose?.min_assurance;
+    const held = input.held.find((h) => h.id === m.credentialId);
+    if (need && held && m.vct === VCT.AADHAAR) {
+      const have = peekJwt<{ assurance?: string }>(splitSdJwt(held.sdJwt).jwt, 'kavach').payload.assurance;
+      if (!meetsAssurance(have, need)) {
+        // Sharing would be refused by the verifier anyway: say why, and that a face check upgrades the card.
+        satisfiable = false;
+        f.push({ code: 'credential.assurance_low', severity: 'caution', params: { need, have: have ?? 'unstated' } });
+      }
+    }
     plan.push({ queryId: m.queryId, vct: m.vct, credentialId: m.credentialId, claims: chosen.claims });
   }
 
@@ -156,6 +168,10 @@ export function explainFinding(fd: Finding, lang: Lang): string {
       return hi
         ? `कवच ${list(vct, p.from, lang)} की जगह केवल ${list(vct, p.to, lang)} भेजेगा।`
         : `Kavach will share ${list(vct, p.to, lang)} instead of ${list(vct, p.from, lang)}.`;
+    case 'credential.assurance_low':
+      return hi
+        ? 'यह संस्था चेहरा-सत्यापित आधार माँगती है। आपका कार्ड सिक्योर QR से बना है — एक बार चेहरा सत्यापन करके उसे अपग्रेड करें।'
+        : 'This verifier needs a face-verified Aadhaar. Your card was made from a Secure QR: upgrade it once with a face check.';
     case 'wallet.missing_credential':
       return hi ? 'आपके वॉलेट में माँगा गया कार्ड नहीं है।' : 'Your wallet does not have the requested card.';
     case 'mandate.claims_out_of_scope':
