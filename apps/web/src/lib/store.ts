@@ -1,0 +1,62 @@
+import * as C from '@pratinidhi/core';
+
+export interface StoredCredential { id: string; vct: string; sdJwt: string; receivedAt: string }
+export interface GivenMandate { jwt: string; payload: C.MandatePayload; toName: string; parentJti?: string }
+export interface HeldMandate { bundle: C.MandateBundle; jti: string; receivedAt: string }
+export interface Wallet {
+  profile: string;
+  name: string;
+  key: C.SigningKey; // privateKey is a non-extractable CryptoKey: it never leaves this browser
+  did: string;
+  credentials: StoredCredential[];
+  given: GivenMandate[];
+  held: HeldMandate[];
+  receipts: string[];
+  ledger: C.LedgerEntry[];
+}
+
+const DB = 'pratinidhi-wallet';
+function db(): Promise<IDBDatabase> {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('wallets', { keyPath: 'profile' });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const r = fn(d.transaction('wallets', mode).objectStore('wallets'));
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function loadWallet(profile: string, name: string): Promise<Wallet> {
+  const existing = await tx<Wallet | undefined>('readonly', (s) => s.get(profile));
+  if (existing) return existing;
+  const k = await C.generateSigningKey(false);
+  const w: Wallet = {
+    profile, name, key: { privateKey: k.privateKey, publicJwk: k.publicJwk, kid: k.kid }, did: C.didFromJwk(k.publicJwk),
+    credentials: [], given: [], held: [], receipts: [], ledger: [],
+  };
+  await saveWallet(w);
+  return w;
+}
+export async function saveWallet(w: Wallet) {
+  await tx('readwrite', (s) => s.put(w));
+  // Public contact card only (DID + name) so the demo's family profiles can find each other, like a scanned QR.
+  localStorage.setItem(`contact:${w.profile}`, JSON.stringify({ name: w.name, did: w.did }));
+}
+export async function resetWallet(profile: string) {
+  await tx('readwrite', (s) => s.delete(profile));
+  localStorage.removeItem(`contact:${profile}`);
+}
+export function contact(profile: string): { name: string; did: string } | null {
+  const v = localStorage.getItem(`contact:${profile}`);
+  return v ? JSON.parse(v) : null;
+}
+export async function log(w: Wallet, kind: C.LedgerKind, data: Record<string, unknown>) {
+  w.ledger = [...w.ledger, await C.appendLedger(w.ledger, kind, data, new Date())];
+}

@@ -1,0 +1,24 @@
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import './styles.css';
+import { LangProvider } from './lib/i18n';
+import { HomePage } from './pages/Home';
+import { WalletPage } from './pages/Wallet';
+import { AgentPage } from './pages/Agent';
+import { OvsePage } from './pages/Ovse';
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <LangProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/" element={<HomePage />} />
+          <Route path="/wallet/:profile" element={<WalletPage />} />
+          <Route path="/agent" element={<AgentPage />} />
+          <Route path="/ovse" element={<OvsePage />} />
+        </Routes>
+      </BrowserRouter>
+    </LangProvider>
+  </StrictMode>,
+);

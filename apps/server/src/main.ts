@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createApp } from './app';
 
 const root = resolve(import.meta.dirname, '../../..');
-const { app } = await createApp({ dataDir: resolve(root, 'data') });
+const { app } = await createApp({ dataDir: process.env.DATA_DIR ?? resolve(root, 'data') });
 const web = resolve(root, 'apps/web/dist');
 if (existsSync(web)) {
   app.use('/*', serveStatic({ root: web }));
