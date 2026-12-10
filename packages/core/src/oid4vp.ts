@@ -34,6 +34,8 @@ export interface RequestPurpose {
   code: string;
   text_en: string;
   text_hi: string;
+  /** Versioned demo service policy, covered by the verifier's signed request object. */
+  service?: { id: string; policy_version: string; policy_digest: string };
   /** Raksha: the principal must personally sign (proof of life), even when a delegate presents. */
   presence_required?: boolean;
   /** Minimum identity assurance of the Aadhaar VC (how strongly the holder was checked at issuance). */

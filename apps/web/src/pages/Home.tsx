@@ -19,6 +19,12 @@ export function HomePage() {
   return (
     <Shell title={t('Consent you can hand over — and take back.', 'सहमति जो आप सौंप सकें — और वापस ले सकें।')}
       subtitle={t('Pratinidhi turns the Aadhaar Verifiable Credential into scoped, time-boxed, revocable permission letters for family members and AI agents.', 'प्रतिनिधि आधार वेरिफ़िएबल क्रेडेंशियल को परिवार और AI एजेंटों के लिए सीमित, समयबद्ध, रद्द करने योग्य अनुमति पत्रों में बदलता है।')}>
+      <section className="card mb-5 border-violet bg-violet-soft">
+        <p className="label text-violet">Seva · {t('service navigator', 'सेवा मार्गदर्शक')}</p>
+        <h2 className="mt-1 text-xl font-bold">{t('Start with the task you need help with', 'उस काम से शुरू करें जिसमें मदद चाहिए')}</h2>
+        <p className="mt-2 text-[#4b4760]">{t('Choose an appointment, bank passbook, pension certificate or ration collection. See the minimum fields, missing cards and identity checks before reviewing consent in your wallet. Planning stays on your device.', 'अपॉइंटमेंट, बैंक पासबुक, पेंशन प्रमाण पत्र या राशन चुनें। वॉलेट में सहमति देने से पहले न्यूनतम फ़ील्ड, आवश्यक कार्ड और पहचान जाँच देखें। योजना इसी उपकरण पर बनती है।')}</p>
+        <Link to="/services" className="btn-primary mt-3">{t('Find a service', 'सेवा खोजें')}</Link>
+      </section>
       <section className="grid gap-4 md:grid-cols-2">
         {steps.map(([to, who, en, hi], i) => (
           <Link key={to} to={to} className="card block transition hover:border-violet hover:shadow-md">

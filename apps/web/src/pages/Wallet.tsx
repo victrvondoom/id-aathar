@@ -220,6 +220,12 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
           <span className={`grid size-10 shrink-0 place-items-center rounded-full bg-${tone} text-white`} aria-hidden>{icon}</span>{headline}
         </h2>
         <p className="mt-3 rounded-xl bg-[#f7f6fa] p-3"><span className="font-semibold">{name}</span> — {lang === 'hi' ? r.request.purpose?.text_hi : r.request.purpose?.text_en}</p>
+        {r.request.purpose.service && <div className="mt-3 rounded-xl border border-violet bg-violet-soft p-3 text-sm" data-testid="service-consent">
+          <p className="font-semibold">{t('Service request you reviewed', 'आपके द्वारा देखा गया सेवा अनुरोध')}</p>
+          <p>{t('This signed request names the service policy. Your wallet approval applies to this request only.', 'इस हस्ताक्षरित अनुरोध में सेवा नीति दर्ज है। आपके वॉलेट की स्वीकृति केवल इसी अनुरोध के लिए है।')}</p>
+          <p className="mt-1 break-all">{r.request.purpose.service.id} · {r.request.purpose.service.policy_version}</p>
+          <details className="mt-1"><summary className="cursor-pointer">{t('Policy fingerprint', 'नीति फ़िंगरप्रिंट')}</summary><code className="break-all text-xs">{r.request.purpose.service.policy_digest}</code></details>
+        </div>}
         {ob && <p className="mt-3 rounded-xl bg-violet-soft p-3" data-testid="on-behalf">{t(`You are acting for ${ob.bundle.principalName} under "${ob.mandate.label}".`, `आप ${ob.bundle.principalName} की ओर से "${ob.mandate.label}" के तहत काम कर रहे हैं।`)}</p>}
         {pairwise && <p className="mt-3 rounded-xl bg-teal-soft p-3 text-sm text-teal">{t('Private copy: this verifier gets its own copy of your card, with a different key and ID. It cannot be matched with what other offices saw.', 'निजी प्रति: इस संस्था को आपके कार्ड की अलग प्रति मिलती है — अलग कुंजी और आईडी। इसे दूसरे कार्यालयों से मिलाया नहीं जा सकता।')}</p>}
         {reasons.length > 0 && <ul className="mt-3 space-y-2">{reasons.map((x, i) => <li key={i} className={`rounded-xl bg-${tone}-soft p-3`}>{x}</li>)}</ul>}

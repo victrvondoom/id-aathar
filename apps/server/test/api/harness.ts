@@ -40,6 +40,8 @@ export const CONTRACT: Array<{ method: 'GET' | 'POST'; path: string; sample: str
   { method: 'GET', path: '/api/health', sample: '/api/health', bare: 200 },
   { method: 'GET', path: '/api/registry', sample: '/api/registry', bare: 200 },
   { method: 'GET', path: '/api/residents', sample: '/api/residents', bare: 200 },
+  { method: 'GET', path: '/api/services', sample: '/api/services', bare: 200 },
+  { method: 'POST', path: '/api/services/:id/requests', sample: '/api/services/bank-passbook/requests', bare: 400, error: 'request.invalid' },
   { method: 'POST', path: '/api/issuers/uidai/offer', sample: '/api/issuers/uidai/offer', bare: 400, error: 'request.invalid' },
   { method: 'GET', path: '/api/issuers/uidai/secure-qr/anchors', sample: '/api/issuers/uidai/secure-qr/anchors', bare: 200 },
   { method: 'POST', path: '/api/issuers/uidai/secure-qr/offer', sample: '/api/issuers/uidai/secure-qr/offer', bare: 400, error: 'request.invalid' },
