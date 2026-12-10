@@ -61,7 +61,7 @@ These are simulated services. A verification receipt does not prove an external 
 
 **A photocopy is not enough.** The issuer verifies again against pinned trust anchors (never a key carried in the QR) and requires the registered mobile number, checked against UIDAI's iterated-SHA-256 hash inside the QR. Five wrong numbers lock that QR, and the lock survives restarts.
 
-**Honest provenance and assurance.**
+
 
 | How the VC was obtained | `assurance` | `evidence[0].type` |
 |---|---|---|

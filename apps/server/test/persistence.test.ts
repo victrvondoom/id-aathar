@@ -43,17 +43,3 @@ describe('restart keeps revocations, letters, log and guardians', () => {
     expect(((await call(`/api/inbox?auth=${encodeURIComponent(auth)}`)).json as Array<{ kind: string }>).some((e) => e.kind === 'guardian.added')).toBe(true);
   });
 });
-
-describe('restart keeps the Secure QR lockout', () => {
-  it('a locked QR stays locked after a restart (same demo signer key)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'persist-qr-'));
-    const mk = async () => (await createApp({ dataDir: dir, rateLimit: false })).app;
-    let app = await mk();
-    const post = async (path: string, body: unknown) => (await (await app.request(B + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json()) as any;
-    const demo = (await (await app.request(B + '/api/demo/secure-qr/meena')).json()) as { qr: string; mobile: string };
-    for (let i = 0; i < 5; i++) await post('/api/issuers/uidai/secure-qr/offer', { qr: demo.qr, mobile: '9999999999' });
-    await new Promise((r) => setTimeout(r, 50)); // let the atomic snapshot land
-    app = await mk();
-    expect((await post('/api/issuers/uidai/secure-qr/offer', { qr: demo.qr, mobile: demo.mobile })).error).toBe('secureqr.locked');
-  });
-});

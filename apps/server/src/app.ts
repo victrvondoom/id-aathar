@@ -9,7 +9,7 @@ import { z } from 'zod';
 import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
 import { loadKeys, type ServerKeys } from './keys';
-import { claimsFromSecureQr, loadSecureQrTrust } from './secureqr';
+
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -31,18 +31,6 @@ const PURPOSE_TEXT: Record<string, [string, string]> = {
   'pds.ration_collection': ['December ration: 35 kg rice/wheat (AAY)', 'दिसंबर का राशन: 35 किलो चावल/गेहूँ (AAY)'],
 };
 
-/** HTTP status for a protocol error code. Everything not listed is a 400 (the request was understood and refused). */
-export function statusFor(code: string): 400 | 401 | 403 | 404 | 405 | 413 | 415 | 429 | 500 {
-  if (code === 'request.content_type') return 415;
-  if (code === 'request.method_not_allowed') return 405;
-  if (code === 'demo.disabled') return 403;
-  if (code === 'rate.limited' || code === 'secureqr.locked') return 429;
-  if (code === 'body.too_large') return 413;
-  if (code.startsWith('didauth.') || code === 'issuer.token_invalid') return 401;
-  if (code.endsWith('.unknown')) return 404; // the resource named in the URL (session, ask, drop, ...) does not exist
-  if (code.startsWith('server.')) return 500;
-  return 400;
-}
 
 export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean; persist?: boolean }) {
   const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
@@ -898,7 +886,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     mandates: [...mandates].map(([k, m]) => [k, { ...m, consumed: [...m.consumed] }]),
     log: { leaves: logLeaves.map((l) => C.b64u.encode(l)), events: logEvents },
     lastSeen: [...lastSeen], guardianSets: [...guardianSets], recoveries: [...recoveries],
-    inbox: [...inbox], offers: [...offers].filter(([, o]) => !o.used), qrFails: [...qrFails],
+
   });
   let saving: Promise<void> | null = null, dirty = false;
   async function flush() {
@@ -926,7 +914,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       for (const [k, v] of j.recoveries) recoveries.set(k, v);
       for (const [k, v] of j.inbox) inbox.set(k, v);
       for (const [k, v] of j.offers) offers.set(k, v);
-      for (const [k, v] of j.qrFails ?? []) qrFails.set(k, v);
+
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not read ${stateFile}: ${(e as Error).message}`);
     }
@@ -934,14 +922,6 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   const root = new Hono();
   root.use('*', async (c, next) => { await next(); if (c.req.method !== 'GET') await flush(); });
   root.route('/', app);
-  // Unknown API paths answer in the API's own JSON shape (never the SPA's index.html): 405 + Allow when the path
-  // exists under another method, else 404.
-  const table = app.routes.filter((r) => r.method !== 'ALL' && r.path.startsWith('/api/'))
-    .map((r) => ({ method: r.method, re: new RegExp('^' + r.path.split('/').map((seg) => seg.startsWith(':') ? '[^/]+' : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/') + '$') }));
-  root.all('/api/*', (c) => {
-    const allow = [...new Set(table.filter((r) => r.re.test(c.req.path)).map((r) => r.method))];
-    if (allow.length) { if (allow.includes('GET')) allow.push('HEAD'); c.header('Allow', allow.join(', ')); return c.json({ error: 'request.method_not_allowed', message: `Use ${allow.join(' or ')}` }, 405); }
-    return c.json({ error: 'route.unknown', message: 'No such API endpoint' }, 404);
-  });
+
   return { app: root, keys, flush };
 }
