@@ -21,9 +21,30 @@ jobs:
         run: FUZZ_RUNS=250 npm run test:api
       - name: API black-box against a running server
         run: |
-          PRATINIDHI_RATE_LIMIT=0 PORT=8799 DATA_DIR="$(mktemp -d)" npx tsx apps/server/src/main.ts &
-          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8799/api/health && break; sleep 0.5; done
-          API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
+          # Keep this server separate from the Playwright-managed server on 8799.
+          port=8798
+          data_dir="$(mktemp -d)"
+          PRATINIDHI_RATE_LIMIT=0 PORT="$port" DATA_DIR="$data_dir" node --import tsx apps/server/src/main.ts &
+          server_pid=$!
+          cleanup() {
+            kill "$server_pid" 2>/dev/null || true
+            wait "$server_pid" 2>/dev/null || true
+            rm -rf -- "$data_dir"
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 1 "http://127.0.0.1:$port/api/health" >/dev/null 2>&1; then
+              API_BASE_URL="http://127.0.0.1:$port" npm run test:api:live
+              exit $?
+            fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              echo "::error::API test server exited before it was ready"
+              exit 1
+            fi
+            sleep 0.5
+          done
+          echo "::error::API test server did not become ready"
+          exit 1
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test --trace off
