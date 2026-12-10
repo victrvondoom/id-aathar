@@ -84,8 +84,9 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   const { request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.jwk ?? null, new Date());
   const registration = trust === 'registered' ? reg.ovses.find((o) => o.id === request.client_id) ?? null : null;
 
-  // Acting for someone: a held mandate that covers this purpose and kind of verifier.
-  const cover = registration && w.held.find((h) => {
+  // Seva previews the selected resident's own cards. Do not silently switch to a different
+  // principal's held mandate at handoff. Delegation remains available in the existing wallet flow.
+  const cover = !request.purpose.service && registration && w.held.find((h) => {
     const m = C.decodeMandate(h.bundle.chain[h.bundle.chain.length - 1]!);
     return m.scope.purposes.includes(request.purpose.code) && m.scope.verifier_categories.some((c) => registration.categories.includes(c)) && m.exp * 1000 > Date.now();
   });

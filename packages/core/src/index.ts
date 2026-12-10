@@ -19,3 +19,4 @@ export * from './recovery';
 export * from './offline';
 export * from './attacks';
 export * from './aadhaarqr';
+export * from './services';
