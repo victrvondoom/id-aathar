@@ -5,7 +5,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createApp } from './app';
 
 const root = resolve(import.meta.dirname, '../../..');
-const { app } = await createApp({ dataDir: process.env.DATA_DIR ?? resolve(root, 'data') });
+// PRATINIDHI_RATE_LIMIT=0 is for API test rigs only (`npm run test:api:live`); never set it on a reachable host.
+const rateLimit = process.env.PRATINIDHI_RATE_LIMIT !== '0';
+if (!rateLimit) console.warn('[pratinidhi] WARNING: rate limiting is OFF (PRATINIDHI_RATE_LIMIT=0) — test rigs only');
+const { app } = await createApp({ dataDir: process.env.DATA_DIR ?? resolve(root, 'data'), rateLimit });
 const web = resolve(root, 'apps/web/dist');
 if (existsSync(web)) {
   app.use('/*', serveStatic({ root: web }));

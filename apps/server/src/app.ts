@@ -9,6 +9,7 @@ import { z } from 'zod';
 import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
 import { loadKeys, type ServerKeys } from './keys';
+
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -16,7 +17,7 @@ type Session = {
   id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
   result?: C.VerificationResult; receipt?: string; offer?: string; createdAt: number; meta?: Record<string, string>;
 };
-type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string };
+type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string; evidence?: Record<string, unknown>; assurance?: C.Assurance };
 type Recovery = { id: string; residentId: string; holder: string; newDid: string; newTp: string; approvals: string[]; status: 'pending' | 'approved'; offer?: string; createdAt: number; deactivated?: number };
 type MandateRec = { jwt: string; payload: C.MandatePayload; revoked: boolean; revokedBy?: string; uses: number; consumed: Set<string>; registeredAt: number; activation?: { by: string; basis: string; at: string } };
 type Ask = { id: string; kind: 'cosign' | 'presence'; rid: string; mandate?: string; to: string[]; from: string; answers: Record<string, string>; createdAt: number };
@@ -30,10 +31,13 @@ const PURPOSE_TEXT: Record<string, [string, string]> = {
   'pds.ration_collection': ['December ration: 35 kg rice/wheat (AAY)', 'दिसंबर का राशन: 35 किलो चावल/गेहूँ (AAY)'],
 };
 
+
 export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean; persist?: boolean }) {
   const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
   const now = opts.now ?? (() => new Date());
   const keys: ServerKeys = await loadKeys(opts.dataDir);
+  const secureQr = await loadSecureQrTrust(opts.dataDir, demo);
+  const qrFails = new Map<string, number>();
   const sessions = new Map<string, Session>();
   const offers = new Map<string, Offer>();
   const tokens = new Map<string, Offer>();
@@ -102,6 +106,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   ];
   /** Purposes where the holder must personally sign even when a nominee submits (proof of life). */
   const PRESENCE_PURPOSES = new Set(['pension.life_certificate']);
+  /** Bank KYC and high-value withdrawals need a face-authenticated Aadhaar VC; a Secure-QR VC is not enough. */
+  const HIGH_ASSURANCE_PURPOSES = new Set(['banking.document_collection', 'banking.high_value_withdrawal']);
   const ovseKey = { 'ovse:drishti-eye-hospital': keys.ovse.hospital, 'ovse:aravali-kisan-bank': keys.ovse.bank, 'ovse:nha-enrolment': keys.ovse.nha, 'ovse:rj-pension-office': keys.ovse.pension, 'ovse:fps-jhunjhunu-112': keys.ovse.fps, 'ovse:jhunjhunu-medical-board': keys.ovse.board } as Record<string, C.SigningKey>;
   const agentDid = C.didFromJwk(keys.agent.publicJwk);
   const registry: C.RegistrySnapshot = {
@@ -190,10 +196,37 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const { jwt, request } = await C.createRequestObject({
       key: key.privateKey, kid: key.kid, clientId: reg.id, clientName: reg.name, category: reg.categories, state: reg.state,
       responseUri: `${base}/api/ovse/requests/${id}/response`, dcql: { credentials },
-      purpose: { code: purposeCode, text_en: en, text_hi: hi, ...(PRESENCE_PURPOSES.has(purposeCode) ? { presence_required: true } : {}) }, now: now(),
+      purpose: { code: purposeCode, text_en: en, text_hi: hi, ...(PRESENCE_PURPOSES.has(purposeCode) ? { presence_required: true } : {}), ...(HIGH_ASSURANCE_PURPOSES.has(purposeCode) ? { min_assurance: 'high' as const } : {}) }, now: now(),
     });
     sessions.set(id, { id, ovse: ovseId, jwt, request, status: 'pending', createdAt: Date.now(), meta });
     return { id, request_uri: `${base}/api/ovse/requests/${id}/object`, link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(`${base}/api/ovse/requests/${id}/object`)}` };
+  }
+
+  /** Shared policy execution for the resident navigator and the existing delegated agent. */
+  async function createServiceSession(policy: C.ServicePolicy, base: string, meta: Record<string, string> = {}) {
+    const digest = await C.servicePolicyDigest(policy);
+    const reg = ovses.find((o) => o.id === policy.verifierId && o.status === 'active');
+    const key = ovseKey[policy.verifierId];
+    if (!reg || !key || reg.retention_days !== policy.retentionDays || policy.requirements.some((r) =>
+      !r.claims.every((claim) => reg.purposes[policy.purposeCode]?.[r.vct]?.includes(claim)))) {
+      throw new C.ProtocolError('service.unavailable', 'This service policy is not supported by the current trust registry.');
+    }
+    const id = C.randomId(9);
+    const requestUri = `${base}/api/ovse/requests/${id}/object`;
+    const service = { id: policy.id, policy_version: policy.version, policy_digest: digest };
+    const { jwt, request } = await C.createRequestObject({
+      key: key.privateKey, kid: key.kid, clientId: reg.id, clientName: reg.name, category: reg.categories, state: reg.state,
+      responseUri: `${base}/api/ovse/requests/${id}/response`,
+      dcql: { credentials: policy.requirements.map((r) => C.claimsQuery(r.queryId, r.vct, [r.claims])) },
+      purpose: { code: policy.purposeCode, text_en: policy.description.en, text_hi: policy.description.hi,
+        min_assurance: policy.minAssurance, ...(policy.presenceRequired ? { presence_required: true } : {}), service },
+      now: now(),
+    });
+    sessions.set(id, { id, ovse: reg.id, jwt, request, status: 'pending', createdAt: now().getTime(), meta: {
+      ...meta, service_id: policy.id, policy_version: policy.version, policy_digest: digest, mode: 'demo-service-verification',
+    } });
+    return { id, request_uri: requestUri, policy_digest: digest,
+      link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(requestUri)}` };
   }
 
   async function handleResponse(sid: string, vp: C.VpToken) {
@@ -203,7 +236,26 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     if (s.request.exp * 1000 < now().getTime()) throw new C.ProtocolError('session.expired');
     const reg = ovses.find((o) => o.id === s.ovse)!;
     s.status = 'processing'; // claimed synchronously: a concurrent response for the same nonce is refused above
-    const result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, env());
+    let result: C.VerificationResult;
+    try { result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, env()); }
+    catch (e) { s.status = 'pending'; throw e; } // a crash in verification must not leave the request stuck in 'processing'
+    // Service planning is a local preview. Only verified issuer claims can satisfy a service policy.
+    // Keep this before consumption and receipts: an unmet predicate must never spend a mandate use.
+    if (result.ok && s.request.purpose.service) {
+      const service = s.request.purpose.service;
+      const policy = C.getServicePolicy(service.id);
+      const matches = service.policy_version === policy.version && service.policy_digest === await C.servicePolicyDigest(policy);
+      const ageRequired = policy.requirements.some((r) => r.vct === A && r.claims.includes('AgeAbove75'));
+      const ageMet = !ageRequired || result.credentials.find((r) => r.vct === A)?.disclosed.AgeAbove75 === true;
+      result.checks.push({ id: 'service_policy', ok: matches, detail: `${policy.id} · ${policy.version}` });
+      if (ageRequired) result.checks.push({ id: 'service_age_predicate', ok: ageMet, detail: 'Demo route requires the issuer-signed AgeAbove75 predicate to be true' });
+      if (!matches || !ageMet) {
+        result.ok = false;
+        result.error = !matches
+          ? { code: 'service.policy_changed', message: 'The service policy changed. Review a fresh request.' }
+          : { code: 'service.predicate_not_met', message: 'This demo route requires AgeAbove75=true. This is not a determination of real scheme eligibility.' };
+      }
+    }
     if (result.ok && result.actor.kind === 'delegate') {
       // Atomic consume on every link: rejects replays and exhausted mandates (double-spend prevention).
       const links = result.actor.chain.map((l) => mandates.get(l.jti)!);
@@ -253,7 +305,13 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   const seenAuth = new Map<string, number>();
   /** DID-auth with replay protection: each token (jti) is accepted once within its 5-minute life. */
   async function didAuth(token: string, aud: string) {
-    const did = await C.verifyDidAuth(token, aud, now());
+    let did: string;
+    try { did = await C.verifyDidAuth(token, aud, now()); }
+    catch (e) {
+      // Any failure to authenticate (bad key type, alg, encoding) is a 401 under one namespace, whatever layer raised it.
+      const code = (e as C.ProtocolError).code;
+      throw code?.startsWith('didauth.') ? e : new C.ProtocolError('didauth.invalid', (e as Error).message);
+    }
     const { jti, exp } = C.peekJwt<{ jti?: string; exp?: number }>(token, 'didauth').payload;
     if (!jti) throw new C.ProtocolError('didauth.no_jti');
     const t = now().getTime();
@@ -289,18 +347,44 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     if (++b.n > max) { c.header('Retry-After', String(Math.ceil((b.reset - t) / 1000))); return c.json({ error: 'rate.limited', message: 'Too many requests; try again in a minute' }, 429); }
     return next();
   };
-  app.use('/api/*', bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ error: 'body.too_large' }, 413) }));
+  app.use('/api/*', bodyLimit({ maxSize: 256 * 1024, onError: (c) => {
+    // The rest of the oversized body is still unread on the socket: close it, or the client's next keep-alive request fails.
+    c.header('Connection', 'close');
+    return c.json({ error: 'body.too_large', message: 'Request body over 256 KiB' }, 413);
+  } }));
+  // CSRF hardening: every API POST must declare a JSON body. Browsers cannot send application/json cross-site
+  // without a CORS preflight (which this server never grants), so forms and text/plain beacons are refused here.
+  app.use('/api/*', async (c, next) => {
+    if (c.req.method !== 'POST') return next();
+    const ct = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (ct !== 'application/json') return c.json({ error: 'request.content_type', message: 'Send the body as application/json' }, 415);
+    return next();
+  });
   app.use('/api/*', limit('all', 1200));
-  for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
+  for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/demo/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
   /** Simulator-only authority actions (civil registry, medical board, reader certs) are off when PRATINIDHI_DEMO=0. */
   const demoOnly = () => { if (!demo) throw new C.ProtocolError('demo.disabled', 'Simulated authority endpoint disabled (PRATINIDHI_DEMO=0)'); };
   const baseOf = (url: string) => new URL(url).origin;
+  // One error shape for every failure: { error: <dotted.code>, message, fields? }, with an HTTP status derived from the code.
   app.onError((e, c) => {
-    const code = (e as C.ProtocolError).code ?? 'server.error';
-    const status = e instanceof z.ZodError ? 400 : code.startsWith('server') ? 500 : code === 'demo.disabled' ? 403 : 400;
-    return c.json({ error: code, message: e instanceof z.ZodError ? 'Invalid request body' : e.message }, status);
+    if (e instanceof z.ZodError) {
+      const fields = [...new Set(e.issues.map((i) => i.path.join('.') || '(body)'))].slice(0, 10);
+      return c.json({ error: 'request.invalid', message: `Invalid request body: ${fields.join(', ')}`, fields }, 400);
+    }
+    const code = (e as C.ProtocolError).code;
+    if (!code) {
+      // Unexpected exception: log it, but never leak internals (stack, file paths, library messages) to the client.
+      console.error('[pratinidhi] unhandled', c.req.method, c.req.path, e);
+      return c.json({ error: 'server.error', message: 'Internal error' }, 500);
+    }
+    return c.json({ error: code, message: e.message }, statusFor(code));
   });
-  const body = async <T>(c: { req: { json: () => Promise<unknown> } }, schema: z.ZodType<T>) => schema.parse(await c.req.json());
+  /** Parses a JSON body (content type already enforced above): malformed JSON → 400 request.malformed_json, schema miss → 400 request.invalid. */
+  const body = async <T>(c: Context, schema: z.ZodType<T>) => {
+    let raw: unknown;
+    try { raw = JSON.parse(await c.req.text()); } catch { throw new C.ProtocolError('request.malformed_json', 'Request body is not valid JSON'); }
+    return schema.parse(raw);
+  };
 
   app.get('/api/health', (c) => c.json({ ok: true, llm: !!process.env.ANTHROPIC_API_KEY }));
   app.get('/api/registry', (c) => c.json(registry));
@@ -312,8 +396,46 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const r = RESIDENTS.find((x) => x.id === residentId);
     if (!r) throw new C.ProtocolError('issuer.resident_unknown', 'Unknown demo resident');
     const code = C.randomId(12);
-    offers.set(code, { code, issuer: 'uidai', claims: r.claims(now()), residentId: r.id });
+    offers.set(code, { code, issuer: 'uidai', claims: r.claims(now()), residentId: r.id, assurance: 'high', evidence: { type: 'face_auth', simulated: true } });
     return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
+  });
+  // Secure QR bridge: a resident scans the UIDAI-signed QR on their own e-Aadhaar / PVC card. The wallet verifies it
+  // on-device first; the issuer re-verifies against pinned anchors and checks the registered mobile, so a photocopy
+  // of someone else's card is not enough. Five wrong mobile numbers lock that QR.
+  app.get('/api/issuers/uidai/secure-qr/anchors', (c) => c.json({ anchors: secureQr.anchors }));
+  app.post('/api/issuers/uidai/secure-qr/offer', async (c) => {
+    const { qr, mobile } = await body(c, z.object({ qr: z.string().max(8000), mobile: z.string().max(20) }));
+    const d = await C.verifySecureQr(qr, secureQr.anchors);
+    const ref = d.fields.referenceid ?? '';
+    if ((qrFails.get(ref) ?? 0) >= 5) throw new C.ProtocolError('secureqr.locked', 'Too many wrong mobile numbers for this QR');
+    if (!(await C.secureQrMatchesMobile(d, mobile))) {
+      qrFails.set(ref, (qrFails.get(ref) ?? 0) + 1);
+      throw new C.ProtocolError('secureqr.mobile_mismatch', 'Mobile number does not match the one registered with this Aadhaar');
+    }
+    qrFails.delete(ref);
+    const code = C.randomId(12);
+    const hash = C.toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', C.utf8(ref)))).slice(0, 16);
+    offers.set(code, {
+      code, issuer: 'uidai', claims: claimsFromSecureQr(d, now()), residentId: `sqr:${hash}`, assurance: 'substantial',
+      evidence: { type: 'aadhaar_secure_qr', signer: d.signer.name, simulated: d.signer.simulated, qr_generated_at: d.generatedAt, holder_check: 'registered_mobile' },
+    });
+    return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
+  });
+  /** Simulator only: a demo resident's Secure QR, signed by the labelled demo signer. */
+  app.get('/api/demo/secure-qr/:residentId', async (c) => {
+    demoOnly();
+    const r = RESIDENTS.find((x) => x.id === c.req.param('residentId'));
+    if (!r || !secureQr.demoKey) throw new C.ProtocolError('issuer.resident_unknown', 'Unknown demo resident');
+    const ts = now().toISOString().replace(/\D/g, '').slice(0, 17);
+    const [y, m, d] = r.dob.split('-');
+    const photo = Uint8Array.from(atob(r.photo.split(',')[1]!), (ch) => ch.charCodeAt(0));
+    const qr = await C.encodeSecureQr({
+      privateKey: secureQr.demoKey, mobile: r.mobile, photo,
+      fields: { referenceid: r.demoUid.slice(-4) + ts, name: r.ResidentName, dob: `${d}-${m}-${y}`, gender: r.gender, careof: '', district: r.address.District,
+        landmark: '', house: r.address.House, location: r.address.Street, pincode: r.address.Pincode, postoffice: r.address.Vtc, state: r.address.State,
+        street: r.address.Street, subdistrict: r.address.District, vtc: r.address.Vtc },
+    });
+    return c.json({ qr, mobile: r.mobile, signer: 'Demo Secure QR signer (simulated UIDAI)' });
   });
   app.post('/api/issuers/token', async (c) => {
     const { code } = await body(c, z.object({ code: z.string().max(64) }));
@@ -349,12 +471,30 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       issued.set(idx, { active: true, residentId: o.residentId, holderTp: await C.thumbprint(holderJwk) });
       const { token: credential } = await C.issueSdJwt({
         key: k.privateKey, kid: k.kid,
-        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } } },
+        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } }, ...(o.evidence ? { evidence: [o.evidence] } : {}), ...(o.issuer === 'uidai' ? { assurance: o.assurance ?? 'high' } : {}) },
         sdClaims: o.claims, now: now(), ttlSeconds: 365 * 86400,
       });
       credentials.push({ credential });
     }
     return c.json({ credentials });
+  });
+
+  // Service navigator. The client sends only an id and the reviewed policy fingerprint, never its
+  // wallet inventory or a proposed claim list. The server derives the entire signed request.
+  app.get('/api/services', async (c) => c.json({
+    demo: true,
+    enabled: demo,
+    policies: await Promise.all(C.DEMO_SERVICE_POLICIES.map(async (policy) => ({ ...policy, digest: await C.servicePolicyDigest(policy) }))),
+  }));
+  app.post('/api/services/:id/requests', async (c) => {
+    const reviewed = await body(c, z.object({ policyVersion: z.string().min(1).max(40), policyDigest: z.string().length(43) }).strict());
+    demoOnly();
+    const policy = C.getServicePolicy(c.req.param('id'));
+    const digest = await C.servicePolicyDigest(policy);
+    if (reviewed.policyVersion !== policy.version || reviewed.policyDigest !== digest) {
+      throw new C.ProtocolError('service.policy_changed', 'This service policy changed. Reload and review it before continuing.');
+    }
+    return c.json(await createServiceSession(policy, baseOf(c.req.url)));
   });
 
   // OVSE verifier backends
@@ -364,7 +504,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/ovse/requests/:rid/object', (c) => {
     const s = sessions.get(c.req.param('rid'));
-    if (!s) return c.json({ error: 'session.unknown' }, 404);
+    if (!s) return c.json({ error: 'session.unknown', message: 'Not found' }, 404);
     return c.body(s.jwt, 200, { 'content-type': 'application/oauth-authz-req+jwt' });
   });
   app.post('/api/ovse/requests/:rid/response', async (c) => {
@@ -374,7 +514,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/ovse/requests/:rid', (c) => {
     const s = sessions.get(c.req.param('rid'));
-    return s ? c.json({ id: s.id, ovse: s.ovse, status: s.status, result: redact(s.result), receipt: s.receipt, request: s.request, meta: s.meta }) : c.json({ error: 'session.unknown' }, 404);
+    return s ? c.json({ id: s.id, ovse: s.ovse, status: s.status, result: redact(s.result), receipt: s.receipt, request: s.request, meta: s.meta }) : c.json({ error: 'session.unknown', message: 'Not found' }, 404);
   });
   app.get('/api/ovse/:id/sessions', (c) => c.json([...sessions.values()].filter((s) => s.ovse === c.req.param('id')).sort((a, b) => b.createdAt - a.createdAt).slice(0, 30)
     .map((s) => ({ id: s.id, status: s.status, result: redact(s.result), receipt: s.receipt, purpose: s.request.purpose, meta: s.meta, createdAt: s.createdAt }))));
@@ -432,7 +572,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/status/mandates/:jti', (c) => {
     const m = mandates.get(c.req.param('jti'));
-    if (!m) return c.json({ error: 'status.unknown' }, 404);
+    if (!m) return c.json({ error: 'status.unknown', message: 'Not found' }, 404);
     const chain = chainOf(m.payload.jti);
     return c.json({ jti: m.payload.jti, revoked: chain.some((x) => x.revoked), uses: m.uses, max_uses: m.payload.caveats.max_uses, exp: m.payload.exp, dormant: chain.map(isDormant).some((d) => d === true) ? true : chain.some((x) => x.payload.caveats.activation) ? false : undefined });
   });
@@ -447,7 +587,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/relay/drops/:id', (c) => {
     const d = drops.get(c.req.param('id'));
-    return d && d.exp > Date.now() ? c.json({ ciphertext: d.ciphertext }) : c.json({ error: 'drop.unknown' }, 404);
+    return d && d.exp > Date.now() ? c.json({ ciphertext: d.ciphertext }) : c.json({ error: 'drop.unknown', message: 'Not found' }, 404);
   });
   app.get('/api/inbox', async (c) => {
     const did = await didAuth(c.req.query('auth') ?? '', 'pratinidhi:inbox');
@@ -542,7 +682,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   });
   app.get('/api/asks/:id', (c) => {
     const a = asks.get(c.req.param('id'));
-    return a ? c.json({ id: a.id, kind: a.kind, answers: Object.values(a.answers), answered: Object.keys(a.answers).length, of: a.to.length }) : c.json({ error: 'ask.unknown' }, 404);
+    return a ? c.json({ id: a.id, kind: a.kind, answers: Object.values(a.answers), answered: Object.keys(a.answers).length, of: a.to.length }) : c.json({ error: 'ask.unknown', message: 'Not found' }, 404);
   });
   app.post('/api/asks/:id/decline', async (c) => {
     const a = asks.get(c.req.param('id'));
@@ -614,11 +754,12 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     if (!g || g.set.iss !== r.holder) throw new C.ProtocolError('recovery.guardians_changed', 'The guardian set changed; start again');
     // Each approval must verify on its own before it is kept.
     await C.verifyRecoveryApprovals({ set: { ...g.set, threshold: 1 }, approvals: [approval], recoveryId: r.id, newKeyThumbprint: r.newTp, now: now() });
-    if (r.status === 'approved') return c.json(recoveryView(r));
+    if (r.status === 'approved' || r.approvals.includes(approval)) return c.json(recoveryView(r)); // idempotent re-send
     r.approvals.push(approval);
     try {
       await C.verifyRecoveryApprovals({ set: g.set, approvals: r.approvals, recoveryId: r.id, newKeyThumbprint: r.newTp, now: now() });
     } catch { return c.json(recoveryView(r)); }
+    if ((r as Recovery).status === 'approved') return c.json(recoveryView(r)); // a concurrent approval already completed it: issue one offer only
     // Threshold met: revoke every old copy (the stolen phone and all letters rooted in it), offer a fresh VC to the new key.
     let n = 0;
     for (const [idx, v] of issued) if (v.residentId === r.residentId) n += deactivate(idx);
@@ -656,7 +797,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
 
   // Sahayak agent
   app.get('/api/agent', (c) => c.json({
-    did: agentDid, name: 'Sahayak AI', llm: !!process.env.ANTHROPIC_API_KEY ? 'claude' : 'rule-based planner',
+    did: agentDid, name: 'Sahayak AI', llm: 'rule-based planner',
     mandates: agentState.bundles.map((b) => { const m = C.decodeMandate(b.chain[b.chain.length - 1]!); return { jti: m.jti, label: m.label, from: b.from.name, principal: b.principalName, scope: m.scope, caveats: m.caveats, exp: m.exp, status: mandates.get(m.jti) ? chainOf(m.jti).some((x) => x.revoked) ? 'revoked' : `${mandates.get(m.jti)!.uses}/${m.caveats.max_uses} used` : 'unregistered' }; }),
     tasks: agentState.tasks.slice(-10).reverse(),
   }));
@@ -706,17 +847,19 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     trace.push({ step: 'Check my permission letters', detail: bundle ? `Using "${C.decodeMandate(bundle.chain[bundle.chain.length - 1]!).label}" from ${bundle.from.name} for ${bundle.principalName}` : 'No active permission covers this task — asking the family to grant one', ok: !!bundle });
     if (!bundle) return { instruction, ok: false, trace };
     const mandate = C.decodeMandate(bundle.chain[bundle.chain.length - 1]!);
-    const ovse = ovses.find((o) => o.status === 'active' && o.purposes[purpose] && o.categories.some((cat) => mandate.scope.verifier_categories.includes(cat)) && (!mandate.scope.states || mandate.scope.states.includes(o.state)));
+    const policy = C.getServicePolicy(purpose === 'healthcare.appointment' ? 'eye-appointment' : 'bank-passbook');
+    const ovse = ovses.find((o) => o.id === policy.verifierId && o.status === 'active' && o.purposes[purpose] && o.categories.some((cat) => mandate.scope.verifier_categories.includes(cat)) && (!mandate.scope.states || mandate.scope.states.includes(o.state)));
     trace.push({ step: 'Search trust registry', detail: ovse ? `Found ${ovse.name} (registered OVSE, ${ovse.district})` : 'No registered verifier matches the permission letter', ok: !!ovse });
     if (!ovse) return { instruction, ok: false, trace };
     const slot = purpose === 'healthcare.appointment' ? 'Fri 12 Dec, 10:30 — Dr. S. Meena, cataract OPD' : 'Mon 15 Dec, 11:00 — Branch counter 2';
     trace.push({ step: 'Pick earliest slot', detail: slot, ok: true });
-    const wantPmjay = !!mandate.scope.claims[P]?.length && purpose === 'healthcare.appointment';
-    const claimSets = purpose === 'healthcare.appointment' ? [['ResidentName', 'Dob'], ['ResidentName', 'AgeAbove75']] : [['ResidentName', 'ResidentImage', 'MaskedUID']];
-    const sess = await createSession(ovse.id, purpose, claimSets, wantPmjay, base, { booking: slot, booked_by: 'Sahayak AI' });
+    const held = bundle.credentials.map((cr, i) => ({ id: String(i), vct: cr.vct, sdJwt: cr.sdJwt }));
+    const plan = await C.buildServicePlan(policy, held);
+    trace.push({ step: 'Plan minimum evidence', detail: `${policy.title.en}: ${plan.sharedClaimCount}/${plan.availableClaimCount} available fields; policy ${policy.version}; ${plan.status}. This preview is checked by the verifier before success.`, ok: plan.status === 'ready' });
+    if (plan.status !== 'ready') return { instruction, ok: false, trace };
+    const sess = await createServiceSession(policy, base, { booking: slot, booked_by: 'Sahayak AI' });
     const s = sessions.get(sess.id)!;
     trace.push({ step: 'Receive verification request', detail: `Signed OID4VP request from ${ovse.name}`, ok: true });
-    const held = bundle.credentials.map((cr, i) => ({ id: String(i), vct: cr.vct, sdJwt: cr.sdJwt }));
     const { trust } = await C.inspectRequestObject(s.jwt, async (id) => ovses.find((o) => o.id === id)?.jwk ?? null, now());
     const a = await C.assessRequest({ request: s.request, trust, registration: ovse, held, mandateScope: mandate.scope, now: now() });
     trace.push({ step: 'Kavach check against my mandate', detail: `${a.verdict.toUpperCase()}: ${a.findings.map((f) => C.explainFinding(f, 'en')).join(' ') || 'Request is within the permission letter.'}`, ok: a.canShare });
@@ -743,7 +886,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     mandates: [...mandates].map(([k, m]) => [k, { ...m, consumed: [...m.consumed] }]),
     log: { leaves: logLeaves.map((l) => C.b64u.encode(l)), events: logEvents },
     lastSeen: [...lastSeen], guardianSets: [...guardianSets], recoveries: [...recoveries],
-    inbox: [...inbox], offers: [...offers].filter(([, o]) => !o.used),
+
   });
   let saving: Promise<void> | null = null, dirty = false;
   async function flush() {
@@ -771,6 +914,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       for (const [k, v] of j.recoveries) recoveries.set(k, v);
       for (const [k, v] of j.inbox) inbox.set(k, v);
       for (const [k, v] of j.offers) offers.set(k, v);
+
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not read ${stateFile}: ${(e as Error).message}`);
     }
@@ -778,5 +922,6 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   const root = new Hono();
   root.use('*', async (c, next) => { await next(); if (c.req.method !== 'GET') await flush(); });
   root.route('/', app);
+
   return { app: root, keys, flush };
 }

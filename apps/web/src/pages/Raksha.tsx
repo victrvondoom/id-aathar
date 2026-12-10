@@ -4,7 +4,7 @@ import { Shell } from '../ui/Shell';
 import { useLang } from '../lib/i18n';
 import { api } from '../lib/api';
 
-type Desk = { ovse: string; purpose: string; claims: string[]; who: 'ravi' | 'kamla'; en: string; hi: string; note: [string, string] };
+type Desk = { ovse: string; purpose: string; claims: string[]; who: 'ravi' | 'kamla' | 'meena'; en: string; hi: string; note: [string, string] };
 const DESKS: Desk[] = [
   { ovse: 'ovse:aravali-kisan-bank', purpose: 'banking.high_value_withdrawal', claims: ['ResidentName', 'MaskedUID'], who: 'ravi', en: 'Bank: ₹80,000 withdrawal', hi: 'बैंक: ₹80,000 निकासी',
     note: ['Ravi alone is refused. Meena must approve on her own phone (2-of-2), like a Safe multisig. Stops one relative from draining an elder\'s account.', 'अकेले रवि को मना होगा। मीना को अपने फ़ोन पर स्वीकृति देनी होगी (2-में-से-2)। एक रिश्तेदार बुज़ुर्ग का खाता खाली नहीं कर सकता।'] },
@@ -16,6 +16,8 @@ const DESKS: Desk[] = [
     note: ['Kamla presents her own card. The shop gets a separate private copy from the one the hospital got.', 'कमला ख़ुद कार्ड दिखाती हैं। दुकान को अस्पताल से अलग निजी प्रति मिलती है।'] },
   { ovse: 'ovse:drishti-eye-hospital', purpose: 'healthcare.appointment', claims: ['ResidentName', 'AgeAbove75'], who: 'kamla', en: 'Hospital: Kamla herself', hi: 'अस्पताल: स्वयं कमला',
     note: ['A second verifier, so you can run the collusion test below.', 'दूसरी संस्था — नीचे मिलान परीक्षण के लिए।'] },
+  { ovse: 'ovse:aravali-kisan-bank', purpose: 'banking.document_collection', claims: ['ResidentName', 'MaskedUID'], who: 'meena', en: 'Bank: open an account (KYC)', hi: 'बैंक: खाता खोलना (KYC)',
+    note: ['Needs a face-verified Aadhaar (high assurance). If Meena made her card from a Secure QR, Kavach says so before sharing and offers a one-tap face-check upgrade.', 'चेहरा-सत्यापित आधार (उच्च आश्वासन) चाहिए। अगर मीना ने कार्ड सिक्योर QR से बनाया है, तो कवच साझा करने से पहले बताता है और चेहरा सत्यापन से अपग्रेड का विकल्प देता है।'] },
 ];
 
 export function RakshaPage() {
@@ -48,13 +50,13 @@ export function RakshaPage() {
       {msg && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{msg}</p>}
       <div className="grid gap-4 md:grid-cols-2">
         {DESKS.map((d, i) => {
-          const last = (sessions[d.ovse] ?? []).find((s) => s.result && s.purpose?.code === d.purpose && (d.who === 'kamla' ? s.result.actor?.kind === 'self' : s.result.actor?.kind === 'delegate'));
+          const last = (sessions[d.ovse] ?? []).find((s) => s.result && s.purpose?.code === d.purpose && (d.who === 'ravi' ? s.result.actor?.kind === 'delegate' : s.result.actor?.kind === 'self'));
           return (
             <section key={i} className="card" data-testid={`desk-${i}`}>
               <h2 className="text-lg font-bold">{t(d.en, d.hi)}</h2>
               <p className="text-[#4b4760]">{t(...d.note)}</p>
               <button className="btn-ghost mt-2" onClick={() => open(i)}>{t('Create request', 'अनुरोध बनाएँ')}</button>
-              {links[i] && <a className="ml-3 text-violet underline" href={links[i]} data-testid={`desk-link-${i}`}>{t(`Open in ${d.who === 'ravi' ? "Ravi's" : "Kamla's"} wallet`, `${d.who === 'ravi' ? 'रवि' : 'कमला'} के वॉलेट में खोलें`)}</a>}
+              {links[i] && <a className="ml-3 text-violet underline" href={links[i]} data-testid={`desk-link-${i}`}>{t(`Open in ${{ ravi: "Ravi's", kamla: "Kamla's", meena: "Meena's" }[d.who]} wallet`, `${{ ravi: 'रवि', kamla: 'कमला', meena: 'मीना' }[d.who]} के वॉलेट में खोलें`)}</a>}
               {last && (
                 <div className={`mt-3 rounded-xl p-3 ${last.result.ok ? 'bg-teal-soft' : 'bg-sindoor-soft'}`}>
                   <p className="font-semibold">{last.result.ok ? t('Verified', 'सत्यापित') : t('Refused', 'अस्वीकृत')}</p>

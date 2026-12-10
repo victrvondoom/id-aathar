@@ -17,11 +17,14 @@
     "start": "npm run start -w @pratinidhi/server",
     "typecheck": "tsc -p packages/core && tsc -p apps/server && tsc -p apps/web",
     "test": "vitest run",
+    "test:api": "vitest run --project server test/api",
+    "test:api:live": "API_BASE_URL=${API_BASE_URL:-http://127.0.0.1:8787} FUZZ_RUNS=${FUZZ_RUNS:-15} vitest run --project server test/api",
     "test:e2e": "npm run build && PW_CHROMIUM=${PW_CHROMIUM:-} playwright test --trace off"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
     "@types/node": "22.20.7",
+    "tsx": "4.23.15",
     "typescript": "5.9.3",
     "vitest": "3.2.7"
   }

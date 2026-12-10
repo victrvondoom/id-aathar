@@ -22,7 +22,8 @@
 5. Kamla's phone gets the receipt. She revokes, and the agent is stopped instantly.
 6. A scam request is blocked in Hindi, out loud.
 7. Raksha: Ravi's ₹80,000 withdrawal stalls until Meena co-signs. The pension office needs Kamla's own face check. The ration shop and hospital compare notes and can't link her. The medical board wakes the sleeping incapacity letter. After a simulated death registration, the ration letter stops working.
-8. Stolen phone, no signal: Ravi and Meena approve moving Kamla's Aadhaar to her new phone. The ration shop, offline, refuses the thief's phone and serves Kamla, QR to QR. Then let a judge press **Run all 10 attacks**.
+8. Stolen phone, no signal: Ravi and Meena approve moving Kamla's Aadhaar to her new phone. The ration shop, offline, refuses the thief's phone and serves Kamla, QR to QR. Then let a judge press **Run all 11 attacks**.
+9. Real Aadhaar in, VC out: Meena scans the Secure QR on her own Aadhaar card. Her phone checks UIDAI's signature offline, she types her registered mobile, and her Aadhaar VC appears, marked *created from Secure QR*. Change one digit of the QR and it is refused. Then she opens a bank account: Kavach explains the bank needs a face-verified Aadhaar, one face check upgrades the card, and the bank accepts it.
 
 ## 4. Why it wins (45 s)
 - Takes the best-proven blockchain primitives (ERC-7710 caveats, UCAN attenuation, nullifiers, revoke.cash, Blockaid simulation, ERC-8004 agent registry, Certificate Transparency, EAS) and rebuilds them on Aadhaar VC rails. No chain, no gas, no tokens.

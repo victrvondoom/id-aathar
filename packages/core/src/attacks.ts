@@ -17,6 +17,7 @@ import { createDisclosure, decodeDisclosure, issueSdJwt, splitSdJwt, joinSdJwt }
 import { newStatusBits, setStatus, signStatusList, statusListChecker, verifyStatusList } from './statuslist';
 import { verifyPresentation, type VerifyEnv } from './verify';
 import { SIM_ISSUERS, VCT } from './catalog';
+import { encodeSecureQr, generateSecureQrSigner, verifySecureQr } from './aadhaarqr';
 import type { RegistrySnapshot } from './registry-types';
 
 export interface AttackOutcome { id: string; blocked: boolean; controlOk: boolean; code: string; detail: string }
@@ -213,6 +214,19 @@ export function attackSuite(now = new Date()): Attack[] {
         // Meena's approval is for Kamla's real recovery, not this one; the thief's own "guardian" signature does not count.
         const selfSigned = await signJwt({ iss: didFromJwk(x.thief.publicJwk), aud: 'recovery', sub: set.iss, rid: 'r2', new_key: tpThief }, { key: x.thief.privateKey, typ: REQUEST_TYP });
         return caught('thief_recovery', control, async () => verifyRecoveryApprovals({ set, approvals: [await ap(x.ravi, 'r2', tpThief), await ap(x.meena, 'r1', tpNew), selfSigned], recoveryId: 'r2', newKeyThumbprint: tpThief, now }));
+      },
+    },
+    {
+      id: 'forged_secure_qr', expect: 'secureqr.signature_invalid',
+      title: ['Edited Aadhaar Secure QR', 'बदला हुआ आधार सिक्योर QR'],
+      how: ['A fraudster re-prints a card QR with the birth year changed to 1945 (to pass a 75+ check) and signs it with his own key.', 'जालसाज़ कार्ड का QR जन्म वर्ष 1945 करके दोबारा छापता है और अपनी कुंजी से हस्ताक्षर करता है।'],
+      run: async () => {
+        const uidai = await generateSecureQrSigner(); const crook = await generateSecureQrSigner();
+        const anchors = [{ name: 'UIDAI (test)', spki: uidai.spki, simulated: true }];
+        const fields = { referenceid: '64022026120810150012', name: 'Meena Sharma', dob: '02-11-1979', gender: 'F', state: 'Maharashtra' };
+        const control = await verifySecureQr(await encodeSecureQr({ privateKey: uidai.privateKey, fields }), anchors).then(() => true, () => false);
+        const forged = await encodeSecureQr({ privateKey: crook.privateKey, fields: { ...fields, dob: '02-11-1945' } });
+        return caught('forged_secure_qr', control, () => verifySecureQr(forged, anchors));
       },
     },
   ];

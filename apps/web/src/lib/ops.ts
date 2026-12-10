@@ -42,6 +42,31 @@ export async function getAadhaar(w: Wallet, residentId: string) {
   await receiveCredential(w, offer.grants[PREAUTH]['pre-authorized_code'], C.SIM_ISSUERS.UIDAI, 3);
 }
 
+/** Secure QR anchors (UIDAI's certificate when configured, the labelled demo signer otherwise), cached for offline use. */
+export async function secureQrAnchors(): Promise<C.SecureQrAnchor[]> {
+  try {
+    const { anchors } = await api<{ anchors: C.SecureQrAnchor[] }>('/api/issuers/uidai/secure-qr/anchors');
+    localStorage.setItem('secure-qr-anchors', JSON.stringify(anchors));
+    return anchors;
+  } catch (e) {
+    const cached = JSON.parse(localStorage.getItem('secure-qr-anchors') ?? 'null');
+    if (cached) return cached;
+    throw e;
+  }
+}
+/** Decode and verify the Secure QR on this device. Nothing is sent anywhere. */
+export async function previewSecureQr(qr: string) {
+  return C.verifySecureQr(qr, await secureQrAnchors());
+}
+/** Exchange a verified Secure QR + registered mobile for an Aadhaar VC (3 pairwise copies). */
+export async function importSecureQr(w: Wallet, qr: string, mobile: string) {
+  const offer = await api('/api/issuers/uidai/secure-qr/offer', { qr, mobile });
+  await receiveCredential(w, offer.grants[PREAUTH]['pre-authorized_code'], C.SIM_ISSUERS.UIDAI, 3);
+}
+export async function demoSecureQr(residentId: string) {
+  return api<{ qr: string; mobile: string; signer: string }>(`/api/demo/secure-qr/${residentId}`);
+}
+
 type Held = { id: string; vct: string; sdJwt: string; key: C.SigningKey; pairwise?: boolean };
 export interface LoadedRequest {
   jwt: string; request: C.RequestObject; trust: C.RequestTrust; registration: C.OvseRegistration | null; assessment: C.KavachAssessment;
@@ -59,8 +84,9 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   const { request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.jwk ?? null, new Date());
   const registration = trust === 'registered' ? reg.ovses.find((o) => o.id === request.client_id) ?? null : null;
 
-  // Acting for someone: a held mandate that covers this purpose and kind of verifier.
-  const cover = registration && w.held.find((h) => {
+  // Seva previews the selected resident's own cards. Do not silently switch to a different
+  // principal's held mandate at handoff. Delegation remains available in the existing wallet flow.
+  const cover = !request.purpose.service && registration && w.held.find((h) => {
     const m = C.decodeMandate(h.bundle.chain[h.bundle.chain.length - 1]!);
     return m.scope.purposes.includes(request.purpose.code) && m.scope.verifier_categories.some((c) => registration.categories.includes(c)) && m.exp * 1000 > Date.now();
   });

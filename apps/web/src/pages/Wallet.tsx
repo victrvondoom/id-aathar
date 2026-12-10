@@ -6,6 +6,8 @@ import { speak, useLang } from '../lib/i18n';
 import { contact, loadWallet, resetWallet, type Wallet as W } from '../lib/store';
 import * as ops from '../lib/ops';
 import QRCode from 'qrcode';
+import jsQR from 'jsqr';
+import { Scan } from './Shop';
 
 const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
   kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
@@ -64,7 +66,10 @@ export function WalletPage() {
       {busy && <p role="status" className="card mb-4 border-violet bg-violet-soft">{busy}</p>}
       {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor">{error}</p>}
       {notice && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{notice}</p>}
-      {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} />}
+      {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} onUpgrade={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), async () => {
+        await ops.getAadhaar(w, p.resident);
+        setPending(await ops.loadRequest(w, `${new URL(pending.request.response_uri).origin}/api/ovse/requests/${pending.rid}/object`));
+      })} />}
       {offline && <OfflineSheet w={w} o={offline} onClose={() => setOffline(null)} />}
 
       <nav className="mb-5 flex gap-2" aria-label={t('Wallet sections', 'वॉलेट भाग')}>
@@ -82,6 +87,7 @@ export function WalletPage() {
               <button className="btn-primary w-full" disabled={!!busy} onClick={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), () => ops.getAadhaar(w, p.resident))}>
                 {t('Verify face & download', 'चेहरा सत्यापित करें और डाउनलोड करें')}
               </button>
+              <SecureQrImport w={w} resident={p.resident} run={run} busy={!!busy} />
               <button className="btn-ghost mt-2 w-full" disabled={!!busy} onClick={() => run(t('Asking your guardians…', 'अभिभावकों से पूछ रहे हैं…'), () => ops.startRecovery(w, p.resident))}>
                 {t('Lost your old phone? Recover with family', 'पुराना फ़ोन खो गया? परिवार की मदद से वापस पाएँ')}
               </button>
@@ -121,6 +127,9 @@ function AadhaarCard({ sdJwt }: { sdJwt: string }) {
   const c = useClaims(sdJwt);
   const { t } = useLang();
   if (!c) return null;
+  const head = C.peekJwt<{ evidence?: Array<Record<string, unknown>>; assurance?: string }>(C.splitSdJwt(sdJwt).jwt, 'vc').payload;
+  const ev = (head.evidence ?? []).find((e) => e.type === 'aadhaar_secure_qr');
+  const asr = head.assurance;
   return (
     <article className="card overflow-hidden p-0" aria-label="Aadhaar Verifiable Credential">
       <div className="flex items-center justify-between bg-gradient-to-r from-[#f4a259] via-white to-[#5aa469] px-5 py-2 text-sm font-semibold">
@@ -130,12 +139,14 @@ function AadhaarCard({ sdJwt }: { sdJwt: string }) {
         <img src={String(c.ResidentImage)} alt="" className="h-28 w-24 rounded-lg border border-line" />
         <div className="min-w-0">
           <p className="text-xl font-bold">{String(c.ResidentName)}</p>
-          <p className="hi text-lg">{String(c.LocalResidentName)}</p>
+          {c.LocalResidentName ? <p className="hi text-lg">{String(c.LocalResidentName)}</p> : null}
           <p className="mt-1">{t('DOB', 'जन्मतिथि')}: {String(c.Dob)} · {String(c.Gender)}</p>
           <p>{String(c.District)}, {String(c.State)}</p>
           <p className="font-mono text-sm">{String(c.MaskedUID)}</p>
+          {asr && <p className={`chip mt-1 text-xs ${asr === 'high' ? 'bg-teal-soft text-teal' : 'bg-haldi-soft'}`} data-testid="vc-assurance">{asr === 'high' ? t('High assurance · face verified', 'उच्च आश्वासन · चेहरा सत्यापित') : t('Substantial assurance · Secure QR + mobile', 'मध्यम आश्वासन · सिक्योर QR + मोबाइल')}</p>}
         </div>
       </div>
+      {ev && <p className="border-t border-line px-5 py-2 text-sm" data-testid="vc-source">▦ {t('Created from your Aadhaar Secure QR', 'आपके आधार सिक्योर QR से बना')} · {String(ev.signer)}</p>}
       <p className="border-t border-line px-5 py-2 text-sm text-teal">✓ {t(`${Object.keys(c).length} fields, each shareable separately`, `${Object.keys(c).length} जानकारियाँ, हर एक अलग से साझा की जा सकती है`)}</p>
     </article>
   );
@@ -172,7 +183,7 @@ function PasteRequest({ onLoad }: { onLoad: (uri: string) => void }) {
 const CAT: Record<string, [string, string]> = { 'hospital.pmjay': ['Ayushman-empanelled hospitals', 'आयुष्मान से जुड़े अस्पताल'], hospital: ['hospitals', 'अस्पताल'], bank: ['banks', 'बैंक'] };
 const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor', '✕'] } as const;
 
-function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void> }) {
+function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void>; onUpgrade?: () => void }) {
   const { t, lang } = useLang();
   const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult } | null>(null);
   const a = r.assessment;
@@ -209,9 +220,18 @@ function ConsentSheet({ w, r, onClose, run }: { w: W; r: ops.LoadedRequest; onCl
           <span className={`grid size-10 shrink-0 place-items-center rounded-full bg-${tone} text-white`} aria-hidden>{icon}</span>{headline}
         </h2>
         <p className="mt-3 rounded-xl bg-[#f7f6fa] p-3"><span className="font-semibold">{name}</span> — {lang === 'hi' ? r.request.purpose?.text_hi : r.request.purpose?.text_en}</p>
+        {r.request.purpose.service && <div className="mt-3 rounded-xl border border-violet bg-violet-soft p-3 text-sm" data-testid="service-consent">
+          <p className="font-semibold">{t('Service request you reviewed', 'आपके द्वारा देखा गया सेवा अनुरोध')}</p>
+          <p>{t('This signed request names the service policy. Your wallet approval applies to this request only.', 'इस हस्ताक्षरित अनुरोध में सेवा नीति दर्ज है। आपके वॉलेट की स्वीकृति केवल इसी अनुरोध के लिए है।')}</p>
+          <p className="mt-1 break-all">{r.request.purpose.service.id} · {r.request.purpose.service.policy_version}</p>
+          <details className="mt-1"><summary className="cursor-pointer">{t('Policy fingerprint', 'नीति फ़िंगरप्रिंट')}</summary><code className="break-all text-xs">{r.request.purpose.service.policy_digest}</code></details>
+        </div>}
         {ob && <p className="mt-3 rounded-xl bg-violet-soft p-3" data-testid="on-behalf">{t(`You are acting for ${ob.bundle.principalName} under "${ob.mandate.label}".`, `आप ${ob.bundle.principalName} की ओर से "${ob.mandate.label}" के तहत काम कर रहे हैं।`)}</p>}
         {pairwise && <p className="mt-3 rounded-xl bg-teal-soft p-3 text-sm text-teal">{t('Private copy: this verifier gets its own copy of your card, with a different key and ID. It cannot be matched with what other offices saw.', 'निजी प्रति: इस संस्था को आपके कार्ड की अलग प्रति मिलती है — अलग कुंजी और आईडी। इसे दूसरे कार्यालयों से मिलाया नहीं जा सकता।')}</p>}
         {reasons.length > 0 && <ul className="mt-3 space-y-2">{reasons.map((x, i) => <li key={i} className={`rounded-xl bg-${tone}-soft p-3`}>{x}</li>)}</ul>}
+        {!ob && onUpgrade && a.findings.some((f) => f.code === 'credential.assurance_low') && (
+          <button className="btn-primary mt-3 w-full" onClick={onUpgrade}>{t('Upgrade with face check', 'चेहरा सत्यापन से अपग्रेड करें')}</button>
+        )}
         {a.canShare && !done && (
           <div className="mt-4">
             <p className="font-semibold">{t('Only this will be shared:', 'केवल यह साझा होगा:')}</p>
@@ -567,5 +587,70 @@ function OfflineSheet({ w, o, onClose }: { w: W; o: ops.OfflineLoaded; onClose: 
         )}
       </div>
     </div>
+  );
+}
+
+/** Aadhaar Secure QR → VC: decode and verify UIDAI's signature on this phone, then exchange it (with the registered mobile) for a VC. */
+function SecureQrImport({ w, resident, run, busy }: { w: W; resident: string; run: (l: string, f: () => Promise<unknown>) => Promise<void>; busy: boolean }) {
+  const { t } = useLang();
+  const [open, setOpen] = useState(false);
+  const [qr, setQr] = useState('');
+  const [img, setImg] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [hint, setHint] = useState('');
+  const [d, setD] = useState<C.SecureQrVerified | null>(null);
+  const [err, setErr] = useState('');
+  const check = async (text: string) => {
+    setQr(text); setD(null); setErr('');
+    try { setD(await ops.previewSecureQr(text)); } catch (e) { setErr(`${(e as C.ProtocolError).code ?? 'error'}: ${(e as Error).message}`); }
+  };
+  const fromImage = async (f: File) => {
+    const bmp = await createImageBitmap(f);
+    const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+    const ctx = c.getContext('2d')!; ctx.drawImage(bmp, 0, 0);
+    const r = jsQR(ctx.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+    if (r?.data) await check(r.data); else setErr(t('No QR found in that image', 'इस चित्र में QR नहीं मिला'));
+  };
+  if (!open) return <button className="btn-ghost mt-2 w-full" disabled={busy} onClick={() => setOpen(true)}>▦ {t('Import from your Aadhaar Secure QR', 'अपने आधार सिक्योर QR से जोड़ें')}</button>;
+  const f = d?.fields ?? {};
+  const showPhoto = d?.photo && d.photo.mime !== 'image/jp2' && d.photo.mime !== 'application/octet-stream';
+  return (
+    <section className="mt-3 rounded-xl border border-[#e4e0ef] p-3" data-testid="secure-qr">
+      <h3 className="font-bold">{t('Aadhaar Secure QR', 'आधार सिक्योर QR')}</h3>
+      <p className="text-sm text-[#4b4760]">{t('The signed QR on your e-Aadhaar, PVC card or Aadhaar letter. It is decoded and its UIDAI signature checked on this phone.', 'आपके ई-आधार, PVC कार्ड या आधार पत्र पर हस्ताक्षरित QR। इसे इसी फ़ोन पर पढ़ा और UIDAI हस्ताक्षर जाँचा जाता है।')}</p>
+      <div className="my-2 flex flex-wrap gap-2">
+        <Scan onText={check} />
+        <label className="btn-ghost cursor-pointer">🖼 {t('From photo / PDF screenshot', 'फ़ोटो / स्क्रीनशॉट से')}<input type="file" accept="image/*" className="hidden" onChange={(e) => e.target.files?.[0] && fromImage(e.target.files[0])} /></label>
+        <button type="button" className="btn-ghost" onClick={async () => {
+          const s = await ops.demoSecureQr(resident);
+          setImg(await QRCode.toDataURL(s.qr, { errorCorrectionLevel: 'L', margin: 1 })); setHint(s.mobile); await check(s.qr);
+        }}>{t('Sample QR (demo signer)', 'नमूना QR (डेमो)')}</button>
+      </div>
+      {img && <img src={img} alt={t('Sample Secure QR', 'नमूना सिक्योर QR')} className="mx-auto my-2 w-48" />}
+      <textarea aria-label={t('Secure QR digits', 'सिक्योर QR अंक')} className="w-full rounded-lg border p-2 font-mono text-xs" rows={2} placeholder={t('…or paste the QR’s long number', '…या QR की लंबी संख्या चिपकाएँ')} value={qr} onChange={(e) => check(e.target.value.trim())} />
+      {err && <p role="alert" className="text-sm text-sindoor">{err}</p>}
+      {d && (
+        <div className="mt-2 rounded-lg bg-teal-soft p-3" data-testid="secure-qr-preview">
+          <p className="font-semibold text-teal">✓ {t('Signature verified on this phone', 'हस्ताक्षर इसी फ़ोन पर सत्यापित')} — {d.signer.name}</p>
+          {d.signer.simulated && <p className="text-xs text-[#6b6780]">{t('Simulated signer for the demo. Real cards verify against UIDAI’s certificate when the operator installs it.', 'डेमो के लिए सिम्युलेटेड हस्ताक्षरकर्ता। असली कार्ड UIDAI प्रमाणपत्र से सत्यापित होते हैं।')}</p>}
+          <div className="mt-2 flex gap-3">
+            {showPhoto && <img src={`data:${d.photo!.mime};base64,${btoa(String.fromCharCode(...d.photo!.bytes))}`} alt="" className="h-20 w-16 rounded object-cover" />}
+            <dl className="text-sm">
+              <div><b>{f.name}</b> · {f.gender} · {C.secureQrDob(f.dob ?? '')}</div>
+              <div>xxxx-xxxx-{d.uidLast4}</div>
+              <div>{[f.house, f.street, f.vtc, f.district, f.state, f.pincode].filter(Boolean).join(', ')}</div>
+              {d.generatedAt && <div className="text-xs text-[#6b6780]">{t('QR generated', 'QR बना')} {d.generatedAt.slice(0, 10)}</div>}
+            </dl>
+          </div>
+          <label className="mt-3 block text-sm font-semibold">{t('Mobile number registered with this Aadhaar', 'इस आधार से जुड़ा मोबाइल नंबर')}
+            <input inputMode="numeric" className="mt-1 w-full rounded-lg border p-2" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder={hint ? `${t('demo', 'डेमो')}: ${hint}` : '98xxxxxxxx'} />
+          </label>
+          <p className="text-xs text-[#6b6780]">{t('A photocopy of someone’s card is not enough: the issuer checks this against the hash inside the QR. 5 wrong tries lock the QR.', 'किसी के कार्ड की फ़ोटोकॉपी काफ़ी नहीं: जारीकर्ता इसे QR के अंदर के हैश से मिलाता है। 5 गलत प्रयास पर QR लॉक।')}</p>
+          <button className="btn-primary mt-2 w-full" disabled={busy || mobile.replace(/\D/g, '').length < 10} onClick={() => run(t('Creating your Aadhaar VC…', 'आपका आधार VC बन रहा है…'), () => ops.importSecureQr(w, qr, mobile))}>
+            {t('Create my Aadhaar VC', 'मेरा आधार VC बनाएँ')}
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
