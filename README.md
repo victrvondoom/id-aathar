@@ -122,10 +122,10 @@ API suite only, in-process (scale the fuzzer with `FUZZ_RUNS`, replay a failure 
 FUZZ_RUNS=250 npm run test:api
 ```
 
-The same suite black-box against a running server (start it with `PRATINIDHI_RATE_LIMIT=0 PORT=8799`):
+The same suite black-box against a running server (start it with `PRATINIDHI_RATE_LIMIT=0 PORT=8798`):
 
 ```bash
-API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
+API_BASE_URL=http://127.0.0.1:8798 npm run test:api:live
 ```
 
 298 unit, integration and API tests and 6 Playwright journeys, all run in CI. CI also runs the deep fuzz and the black-box run.
