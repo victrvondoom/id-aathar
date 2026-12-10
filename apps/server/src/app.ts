@@ -336,7 +336,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   // One error shape for every failure: { error: <dotted.code>, message, fields? }, with an HTTP status derived from the code.
   app.onError((e, c) => {
     if (e instanceof z.ZodError) {
-      const fields = [...new Set(e.issues.map((i) => i.path.join('.') || '(body)'))].slice(0, 10);
+      const fields = [...new Set(e.issues.map((i) => i.path.map(String).join('.') || '(body)'))].slice(0, 10);
       return c.json({ error: 'request.invalid', message: `Invalid request body: ${fields.join(', ')}`, fields }, 400);
     }
     const code = (e as C.ProtocolError).code;
@@ -354,7 +354,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return schema.parse(raw);
   };
 
-  app.get('/api/health', (c) => c.json({ ok: true, llm: !!process.env.ANTHROPIC_API_KEY }));
+  app.get('/api/health', (c) => c.json({ ok: true }));
   app.get('/api/registry', (c) => c.json(registry));
   app.get('/api/residents', (c) => c.json(RESIDENTS.map((r) => ({ id: r.id, name: r.ResidentName, name_local: r.LocalResidentName, uid: r.demoUid }))));
 
@@ -458,7 +458,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return c.body(s.jwt, 200, { 'content-type': 'application/oauth-authz-req+jwt' });
   });
   app.post('/api/ovse/requests/:rid/response', async (c) => {
-    const { vp_token } = await body(c, z.object({ vp_token: z.record(z.array(z.string().max(200_000)).max(1)), state: z.string().optional() }));
+    const { vp_token } = await body(c, z.object({ vp_token: z.record(z.string().max(64), z.array(z.string().max(200_000)).max(1)).refine((v) => Object.keys(v).length <= 8, 'Too many credentials'), state: z.string().max(200).optional() }));
     const s = await handleResponse(c.req.param('rid'), vp_token);
     return c.json({ status: s.status, result: s.result, receipt: s.receipt, offer: s.offer });
   });
@@ -747,7 +747,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
 
   // Sahayak agent
   app.get('/api/agent', (c) => c.json({
-    did: agentDid, name: 'Sahayak AI', llm: !!process.env.ANTHROPIC_API_KEY ? 'claude' : 'rule-based planner',
+    did: agentDid, name: 'Sahayak AI', llm: 'rule-based planner', // no language model sees personal data
     mandates: agentState.bundles.map((b) => { const m = C.decodeMandate(b.chain[b.chain.length - 1]!); return { jti: m.jti, label: m.label, from: b.from.name, principal: b.principalName, scope: m.scope, caveats: m.caveats, exp: m.exp, status: mandates.get(m.jti) ? chainOf(m.jti).some((x) => x.revoked) ? 'revoked' : `${mandates.get(m.jti)!.uses}/${m.caveats.max_uses} used` : 'unregistered' }; }),
     tasks: agentState.tasks.slice(-10).reverse(),
   }));
