@@ -118,6 +118,9 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     expect(Object.keys(sess.result.credentials[0].disclosed).sort()).toEqual(['AgeAbove75', 'ResidentName']);
     const receipt = C.peekReceipt(sess.receipt);
     expect(receipt.actor.kind).toBe('delegate');
+    expect(receipt.purpose.service?.id).toBe('eye-appointment');
+    expect(receipt.outcome?.policy_digest).toBe(await C.servicePolicyDigest(C.getServicePolicy('eye-appointment')));
+    expect(t1.trace).toContainEqual(expect.objectContaining({ step: 'Plan minimum evidence', ok: true }));
 
     // Kamla's inbox got the receipt
     const auth = await C.createDidAuth({ key: kamla.privateKey, jwk: kamla.publicJwk, aud: 'pratinidhi:inbox', now: new Date() });

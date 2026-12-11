@@ -4,7 +4,7 @@
 
 > Demo only. The UIDAI and NHA issuers are **simulated**, and every resident, hospital, bank, shop and office is fictional. Not affiliated with UIDAI or NHA.
 
-## The four stories
+## The five stories
 
 | Story | What happens | Where |
 |---|---|---|
@@ -12,6 +12,25 @@
 | **2. Raksha (protection)** | A ₹80,000 withdrawal needs two family members; a pension needs Kamla's own fresh proof of life; a sleeping letter wakes only on a medical board certificate; a registered death stops everything. | `/raksha` |
 | **3. Stolen phone, no signal** | Kamla's guardians move her Aadhaar to a new phone; the offline ration shop refuses the thief's phone and serves Kamla, QR to QR. Then 21 real attacks are run live. | `/shop`, `/attacks` |
 | **4. Real Aadhaar in** | Meena scans the UIDAI-signed Secure QR on her own Aadhaar card. Her phone checks the signature offline, she confirms her registered mobile with a one-time code, and her Aadhaar VC appears. A bank asks for more: one face check upgrades it. | `/wallet/meena`, `/raksha` |
+| **5. Seva: choose the errand first** | Pick a service, privately check which cards and fields it needs, resolve a missing card or assurance upgrade, then review the exact signed request in the wallet. The receipt records the policy used. Sahayak uses the same policies under its existing permission letters. | `/services`, `/agent` |
+
+## Seva: from an errand to the minimum evidence
+
+Seva connects the existing protocol features into a service journey. Its English/Hindi navigator reads the selected resident's own cards in IndexedDB. Browsing and planning send no credential tokens, values or wallet inventory to the server. It explains required fields, missing evidence, assurance, retention and next steps. A local **ready** result is a preparation check; the verifier independently checks the signed presentation before recording success.
+
+| Demo service | Fields requested | Additional step |
+|---|---|---|
+| Ayushman enrolment | Name, issuer-provided `AgeAbove75`, state | This demonstration requires the age predicate to be true; it does not implement every rule of the real 70+ scheme |
+| Eye appointment | Name, `AgeAbove75`, Ayushman ID, scheme | Get a missing demo Ayushman credential first |
+| Bank passbook collection | Name, masked Aadhaar reference | The demo bank requires high assurance; a Secure QR card reaches the wallet's simulated upgrade flow |
+| Pension certificate | Name, masked Aadhaar reference | The principal's presence requirement remains explicit |
+| Ration collection | Name, masked Aadhaar reference | Credential verification alone does not establish ration entitlement |
+
+The server publishes five versioned policies at `GET /api/services`. Creating a request sends only `{ policyVersion, policyDigest }` to `POST /api/services/:id/requests`. The server derives the verifier, purpose and exact query from its own policy; changed policies require another review. The signed request and successful consent receipt both carry the service ID, policy version and digest. Required age predicates are checked on verified issuer claims before a mandate use is consumed or a receipt is issued.
+
+Sahayak's existing hospital and bank tasks use the same policies and report their minimum-evidence plan before presenting under their existing mandates. The navigator itself uses the chosen resident's own cards and does not automatically switch to another person's mandate.
+
+These are simulated services. A verification receipt does not prove an external appointment, payment or benefit was delivered. No paid model or new external service is needed. See the [implementation guide](docs/seva-service-navigator.md), [verified hackathon research and roadmap](docs/hackathon-research-2026-12-10.md), and [15-project source table](docs/hackathon-projects-2026-12-10.csv).
 
 ## Blockchain ideas, adapted to Aadhaar
 
@@ -42,7 +61,7 @@
 
 **A photocopy is not enough.** The issuer verifies again against pinned trust anchors (never a key carried in the QR) and requires the registered mobile number, checked against UIDAI's iterated-SHA-256 hash inside the QR. That hash alone proves little: with the last 4 digits printed in the QR, the rest can be brute-forced from a photocopy in about a second ([measured](docs/BENCHMARKS.md#why-the-secure-qr-import-now-needs-a-one-time-code)). So the issuer then sends a **6-digit one-time code** to that number (3 tries, 5-minute expiry, at most 3 codes per QR per 15 minutes). Five wrong numbers lock that QR, and the lock survives restarts. Without an SMS gateway, demo mode shows the code as a simulated SMS on screen and production mode refuses.
 
-**Honest provenance and assurance.**
+
 
 | How the VC was obtained | `assurance` | `evidence[0].type` |
 |---|---|---|
@@ -70,6 +89,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 2. **Raksha.** `/raksha`: create each desk's request and open it in the named wallet (co-signed withdrawal, proof of life, nominee ration, collusion test), then the medical board and death registration.
 3. **Stolen phone.** In Kamla's wallet, make Ravi and Meena her guardians. In a second browser profile, open Kamla's wallet and choose *Lost your old phone? Recover with family*; Ravi and Meena approve from their inboxes. `/shop` syncs, goes offline, refuses the old phone and serves the new one. Finish on `/attacks` → **Run all 21 attacks**.
 4. **Real Aadhaar in.** Meena's wallet → *Import from your Aadhaar Secure QR* → *Sample QR (demo signer)* → change one digit (refused), restore it → type the demo mobile shown → *Send code to my mobile* → type the code from the simulated SMS → *Verify code and create my Aadhaar VC*. Then `/raksha` → **Bank: open an account (KYC)** → *Create request* → *Open in Meena's wallet*: Kavach explains the bank needs a face-verified Aadhaar → *Upgrade with face check* → *Share these* → the desk shows *Verified*.
+5. **Seva.** Open Kamla's wallet and obtain a demo Aadhaar. Open `/services` → **Collect a bank passbook** → review the two requested fields → **Review in wallet** → inspect the service policy → **Share these**. The signed receipt is in History. Select **Book an eye appointment** to see the missing-card prerequisite. For the assurance path, import Meena's sample Secure QR, choose the bank service, then **Review required upgrade**.
 
 ### Pages
 
@@ -79,6 +99,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 | `/wallet/kamla`, `/wallet/ravi`, `/wallet/meena` | Resident wallets (each browser profile keeps its own non-extractable keys) |
 | `/ovse` | Hospital desk: verifier sessions, chain of trust, transparency log |
 | `/agent` | Sahayak AI agent console |
+| `/services` | Seva: local service planning, minimal evidence, prerequisites and wallet handoff |
 | `/raksha` | Bank, pension office, ration shop, hospital, medical board, civil registry |
 | `/shop` | Offline ration-shop reader |
 | `/attacks` | Attack console |
@@ -137,15 +158,15 @@ API suite only, in-process (scale the fuzzer with `FUZZ_RUNS`, replay a failure 
 FUZZ_RUNS=250 npm run test:api
 ```
 
-The same suite black-box against a running server (start it with `PRATINIDHI_RATE_LIMIT=0 PORT=8799`):
+The same suite black-box against a running server (start it with `PRATINIDHI_RATE_LIMIT=0 PORT=8798`):
 
 ```bash
-API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
+API_BASE_URL=http://127.0.0.1:8798 npm run test:api:live
 ```
 
-366 unit, integration and API tests (93 core, 273 server) and 6 Playwright journeys, all run in CI. CI also runs `npm audit`, the deep fuzz, the black-box run and a benchmark smoke run that fails if any attack gets through.
+411 unit, integration and API tests (116 core, 295 server) and 10 Playwright journeys, all run in CI. CI also runs `npm audit`, the deep fuzz, the black-box run and a benchmark smoke run that fails if any attack gets through.
 
-- **API (218 tests across 44 endpoints):**
+- **API (227 tests across 46 endpoints):**
   - **Route inventory:** the build fails if any route lacks a contract entry.
   - **Per endpoint:** documented status and error code for a bare request; JSON error shape; security headers; 405 + `Allow` for the wrong method; 400 `request.malformed_json` for broken JSON; 415 for `text/plain`, form and multipart bodies; 4xx for non-object JSON.
   - **Edges:** validation errors name the bad fields; length caps; 413 that does not poison keep-alive; no stack traces or paths in any error.
@@ -157,7 +178,7 @@ API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
 
 - **Core:** SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs, Raksha, status list, guardian sets, offline QR packing, Secure QR (decode, signature, tampering, mobile hash, `.cer` parsing), the 21-attack suite, the incremental Merkle log against a reference RFC 6962 implementation (every root, audit path and consistency proof up to 70 leaves), decompression bombs, strict token shapes, and Kavach against obfuscated scam text and lookalike verifiers with zero false alarms on the demo's real purposes.
 - **Server:** issuance → enrolment → delegation → agent → revoke; Raksha; guardian recovery and a thief's guardian swap; offline shop; security headers, body cap, demo gate, rate limits; Secure QR bridge (forged QR, photocopy lockout, one-time code mismatch / expiry / throttling, SMS hook, evidence, production mode); Host injection and DNS rebinding, cross-site POSTs, spoofed `X-Forwarded-For`, bounded tables and expiry, DID-auth replay, log proofs over HTTP; assurance (bank refuses a Secure-QR VC, accepts a face-verified one); state and lockouts surviving a restart.
-- **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade. Screenshots are in `docs/screenshots/`.
+- **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade; Seva local-only planning, minimum bank request, false-age review and assurance upgrade. Screenshots are in `docs/screenshots/`.
 
 ## Benchmarks
 

@@ -282,6 +282,33 @@ export async function createApp(opts: AppOptions) {
     return { id, request_uri: `${base}/api/ovse/requests/${id}/object`, link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(`${base}/api/ovse/requests/${id}/object`)}` };
   }
 
+  /** Shared policy execution for the resident navigator and the existing delegated agent. */
+  async function createServiceSession(policy: C.ServicePolicy, base: string, meta: Record<string, string> = {}) {
+    const digest = await C.servicePolicyDigest(policy);
+    const reg = ovses.find((o) => o.id === policy.verifierId && o.status === 'active');
+    const key = ovseKey[policy.verifierId];
+    if (!reg || !key || reg.retention_days !== policy.retentionDays || policy.requirements.some((r) =>
+      !r.claims.every((claim) => reg.purposes[policy.purposeCode]?.[r.vct]?.includes(claim)))) {
+      throw new C.ProtocolError('service.unavailable', 'This service policy is not supported by the current trust registry.');
+    }
+    const id = C.randomId(9);
+    const requestUri = `${base}/api/ovse/requests/${id}/object`;
+    const service = { id: policy.id, policy_version: policy.version, policy_digest: digest };
+    const { jwt, request } = await C.createRequestObject({
+      key: key.privateKey, kid: key.kid, clientId: reg.id, clientName: reg.name, category: reg.categories, state: reg.state,
+      responseUri: `${base}/api/ovse/requests/${id}/response`,
+      dcql: { credentials: policy.requirements.map((r) => C.claimsQuery(r.queryId, r.vct, [r.claims])) },
+      purpose: { code: policy.purposeCode, text_en: policy.description.en, text_hi: policy.description.hi,
+        min_assurance: policy.minAssurance, ...(policy.presenceRequired ? { presence_required: true } : {}), service },
+      now: now(),
+    });
+    sessions.set(id, { id, ovse: reg.id, jwt, request, status: 'pending', createdAt: now().getTime(), meta: {
+      ...meta, service_id: policy.id, policy_version: policy.version, policy_digest: digest, mode: 'demo-service-verification',
+    } });
+    return { id, request_uri: requestUri, policy_digest: digest,
+      link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(requestUri)}` };
+  }
+
   async function handleResponse(sid: string, vp: C.VpToken) {
     const s = sessions.get(sid);
     if (!s) throw new C.ProtocolError('session.unknown');
@@ -292,6 +319,23 @@ export async function createApp(opts: AppOptions) {
     let result: C.VerificationResult;
     try { result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, env()); }
     catch (e) { s.status = 'pending'; throw e; } // a crash in verification must not leave the request stuck in 'processing'
+    // Service planning is a local preview. Only verified issuer claims can satisfy a service policy.
+    // Keep this before consumption and receipts: an unmet predicate must never spend a mandate use.
+    if (result.ok && s.request.purpose.service) {
+      const service = s.request.purpose.service;
+      const policy = C.getServicePolicy(service.id);
+      const matches = service.policy_version === policy.version && service.policy_digest === await C.servicePolicyDigest(policy);
+      const ageRequired = policy.requirements.some((r) => r.vct === A && r.claims.includes('AgeAbove75'));
+      const ageMet = !ageRequired || result.credentials.find((r) => r.vct === A)?.disclosed.AgeAbove75 === true;
+      result.checks.push({ id: 'service_policy', ok: matches, detail: `${policy.id} · ${policy.version}` });
+      if (ageRequired) result.checks.push({ id: 'service_age_predicate', ok: ageMet, detail: 'Demo route requires the issuer-signed AgeAbove75 predicate to be true' });
+      if (!matches || !ageMet) {
+        result.ok = false;
+        result.error = !matches
+          ? { code: 'service.policy_changed', message: 'The service policy changed. Review a fresh request.' }
+          : { code: 'service.predicate_not_met', message: 'This demo route requires AgeAbove75=true. This is not a determination of real scheme eligibility.' };
+      }
+    }
     if (result.ok && result.actor.kind === 'delegate') {
       // Atomic consume on every link: rejects replays and exhausted mandates (double-spend prevention).
       const links = result.actor.chain.map((l) => mandates.get(l.jti)!);
@@ -412,7 +456,7 @@ export async function createApp(opts: AppOptions) {
   app.use('/api/*', limit('all', 1200));
   for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/demo/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
   // Endpoints that make the server keep something (a session, a drop, a log entry, an ask): a tighter budget.
-  for (const p of ['/api/ovse/*/requests', '/api/scam/request', '/api/relay/drops', '/api/status/mandates', '/api/status/mandates/*', '/api/asks', '/api/asks/*', '/api/agent/*']) app.use(p, limit('create', 240, ['POST']));
+  for (const p of ['/api/ovse/*/requests', '/api/services/*/requests', '/api/scam/request', '/api/relay/drops', '/api/status/mandates', '/api/status/mandates/*', '/api/asks', '/api/asks/*', '/api/agent/*']) app.use(p, limit('create', 240, ['POST']));
   /** Simulator-only authority actions (civil registry, medical board, reader certs) are off when PRATINIDHI_DEMO=0. */
   const demoOnly = () => { if (!demo) throw new C.ProtocolError('demo.disabled', 'Simulated authority endpoint disabled (PRATINIDHI_DEMO=0)'); };
   /** Origin for every URL the server signs: PUBLIC_ORIGIN, or the request's Host after the allowlist check. */
@@ -560,6 +604,24 @@ export async function createApp(opts: AppOptions) {
       credentials.push({ credential });
     }
     return c.json({ credentials });
+  });
+
+  // Service navigator. The client sends only an id and the reviewed policy fingerprint, never its
+  // wallet inventory or a proposed claim list. The server derives the entire signed request.
+  app.get('/api/services', async (c) => c.json({
+    demo: true,
+    enabled: demo,
+    policies: await Promise.all(C.DEMO_SERVICE_POLICIES.map(async (policy) => ({ ...policy, digest: await C.servicePolicyDigest(policy) }))),
+  }));
+  app.post('/api/services/:id/requests', async (c) => {
+    const reviewed = await body(c, z.object({ policyVersion: z.string().min(1).max(40), policyDigest: z.string().length(43) }).strict());
+    demoOnly();
+    const policy = C.getServicePolicy(c.req.param('id'));
+    const digest = await C.servicePolicyDigest(policy);
+    if (reviewed.policyVersion !== policy.version || reviewed.policyDigest !== digest) {
+      throw new C.ProtocolError('service.policy_changed', 'This service policy changed. Reload and review it before continuing.');
+    }
+    return c.json(await createServiceSession(policy, base(c)));
   });
 
   // OVSE verifier backends
@@ -941,17 +1003,19 @@ export async function createApp(opts: AppOptions) {
     trace.push({ step: 'Check my permission letters', detail: bundle ? `Using "${C.decodeMandate(bundle.chain[bundle.chain.length - 1]!).label}" from ${bundle.from.name} for ${bundle.principalName}` : 'No active permission covers this task — asking the family to grant one', ok: !!bundle });
     if (!bundle) return { instruction, ok: false, trace };
     const mandate = C.decodeMandate(bundle.chain[bundle.chain.length - 1]!);
-    const ovse = ovses.find((o) => o.status === 'active' && o.purposes[purpose] && o.categories.some((cat) => mandate.scope.verifier_categories.includes(cat)) && (!mandate.scope.states || mandate.scope.states.includes(o.state)));
+    const policy = C.getServicePolicy(purpose === 'healthcare.appointment' ? 'eye-appointment' : 'bank-passbook');
+    const ovse = ovses.find((o) => o.id === policy.verifierId && o.status === 'active' && o.purposes[purpose] && o.categories.some((cat) => mandate.scope.verifier_categories.includes(cat)) && (!mandate.scope.states || mandate.scope.states.includes(o.state)));
     trace.push({ step: 'Search trust registry', detail: ovse ? `Found ${ovse.name} (registered OVSE, ${ovse.district})` : 'No registered verifier matches the permission letter', ok: !!ovse });
     if (!ovse) return { instruction, ok: false, trace };
     const slot = purpose === 'healthcare.appointment' ? 'Fri 12 Dec, 10:30 — Dr. S. Meena, cataract OPD' : 'Mon 15 Dec, 11:00 — Branch counter 2';
     trace.push({ step: 'Pick earliest slot', detail: slot, ok: true });
-    const wantPmjay = !!mandate.scope.claims[P]?.length && purpose === 'healthcare.appointment';
-    const claimSets = purpose === 'healthcare.appointment' ? [['ResidentName', 'Dob'], ['ResidentName', 'AgeAbove75']] : [['ResidentName', 'ResidentImage', 'MaskedUID']];
-    const sess = await createSession(ovse.id, purpose, claimSets, wantPmjay, base, { booking: slot, booked_by: 'Sahayak AI' });
+    const held = bundle.credentials.map((cr, i) => ({ id: String(i), vct: cr.vct, sdJwt: cr.sdJwt }));
+    const plan = await C.buildServicePlan(policy, held);
+    trace.push({ step: 'Plan minimum evidence', detail: `${policy.title.en}: ${plan.sharedClaimCount}/${plan.availableClaimCount} available fields; policy ${policy.version}; ${plan.status}. This preview is checked by the verifier before success.`, ok: plan.status === 'ready' });
+    if (plan.status !== 'ready') return { instruction, ok: false, trace };
+    const sess = await createServiceSession(policy, base, { booking: slot, booked_by: 'Sahayak AI' });
     const s = sessions.get(sess.id)!;
     trace.push({ step: 'Receive verification request', detail: `Signed OID4VP request from ${ovse.name}`, ok: true });
-    const held = bundle.credentials.map((cr, i) => ({ id: String(i), vct: cr.vct, sdJwt: cr.sdJwt }));
     const { trust } = await C.inspectRequestObject(s.jwt, async (id) => ovses.find((o) => o.id === id)?.jwk ?? null, now());
     const reg = registryFor(base);
     const a = await C.assessRequest({ request: s.request, trust, registration: reg.ovses.find((o) => o.id === ovse.id) ?? null, held, mandateScope: mandate.scope, registry: reg, now: now() });
@@ -1050,5 +1114,6 @@ export async function createApp(opts: AppOptions) {
     if (allow.length) { if (allow.includes('GET')) allow.push('HEAD'); c.header('Allow', allow.join(', ')); return c.json({ error: 'request.method_not_allowed', message: `Use ${allow.join(' or ')}` }, 405); }
     return c.json({ error: 'route.unknown', message: 'No such API endpoint' }, 404);
   });
+
   return { app: root, keys, flush };
 }

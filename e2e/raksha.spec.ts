@@ -73,6 +73,24 @@ test('Raksha: co-sign, proof of life, nominee, unlinkable copies, incapacity swi
   await sheet.getByRole('button', { name: 'Share these' }).click();
   await expect(sheet.getByTestId('share-result')).toContainText('Shared and verified');
 
+  // Seva previews Ravi's own cards. His existing nominee mandate must not silently switch the
+  // reviewed request to Kamla; the ordinary desk requests above and below still use that mandate.
+  await ravi.goto('/wallet/ravi');
+  await ravi.getByRole('button', { name: 'Verify face & download' }).click();
+  await expect(ravi.getByLabel('Aadhaar Verifiable Credential')).toContainText('Ravi Kumar');
+  await ravi.goto('/services?profile=ravi&service=ration-collection');
+  await expect(ravi.getByTestId('service-plan-status')).toHaveAttribute('data-status', 'ready');
+  await ravi.getByRole('button', { name: 'Review in wallet' }).click();
+  sheet = ravi.getByRole('dialog');
+  await expect(sheet.getByTestId('service-consent')).toContainText('ration-collection');
+  await expect(sheet.getByTestId('on-behalf')).toHaveCount(0);
+  const selfResponse = ravi.waitForResponse((r) => /\/api\/ovse\/requests\/[^/]+\/response$/.test(new URL(r.url()).pathname) && r.request().method() === 'POST');
+  await sheet.getByRole('button', { name: 'Share these' }).click();
+  const selfResult = await (await selfResponse).json();
+  expect(selfResult.status).toBe('verified');
+  expect(selfResult.result.actor.kind).toBe('self');
+  expect(selfResult.result.credentials[0].disclosed.ResidentName).toBe('Ravi Kumar');
+
   // 4. Kamla herself at the ration shop and the hospital: private copies → collusion test
   for (const i of [3, 4]) {
     sheet = await openDesk(i, page);
