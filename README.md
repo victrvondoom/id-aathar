@@ -203,7 +203,7 @@ The same suite black-box against a running server (start it with `PRATINIDHI_RAT
 API_BASE_URL=http://127.0.0.1:8798 npm run test:api:live
 ```
 
-479 unit, integration and API tests (173 core, 306 server) and 21 configured Playwright journeys. The unit suite, typecheck and production build passed locally on 11 December 2026 for My services. Browser results are reported by the PR's hosted CI: the local environment had no working Chromium binary and its download returned HTTP 403. CI also runs `npm audit`, the deep fuzz, the black-box run and the existing benchmark smoke gate.
+The automated suites cover core protocols, server/API behavior, client-side receipt failure handling, and Playwright service and wallet journeys. CI runs type checking, these suites, `npm audit`, deep API fuzzing, a live-server API run, the benchmark smoke gate and a production build. Use the [current GitHub Actions run](https://github.com/victrvondoom/id-aathar/actions) for the tested commit and results. My services regressions include receipt trust outages, local storage failures, wallet reset, retention and delayed status responses; see [the focused validation guide](docs/service-activity.md#focused-validation).
 
 - **API (230 tests across 47 endpoints):**
   - **Route inventory:** the build fails if any route lacks a contract entry.

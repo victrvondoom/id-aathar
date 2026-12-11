@@ -123,6 +123,16 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   return { jwt, request, trust, registration, assessment, rid: ridOf(request), held };
 }
 
+/** A bounded compact receipt can be retained as untrusted evidence, never rendered from this peek. */
+function plausibleReceipt(token: unknown): token is string {
+  if (typeof token !== 'string' || token.length > 65536 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) return false;
+  try {
+    const { header, payload } = C.peekJwt(token, 'receipt');
+    return header.typ === C.RECEIPT_TYP && typeof payload.iss === 'string' && payload.iss.length > 0 && payload.iss.length <= 512
+      && typeof payload.jti === 'string' && payload.jti.length > 0 && payload.jti.length <= 256;
+  } catch { return false; }
+}
+
 export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: string[]; presence?: string } = {}) {
   if (!r.assessment.canShare) throw new Error('Kavach blocked this request');
   const picked = r.assessment.plan.map((p) => r.held.find((h) => h.id === p.credentialId)!);
@@ -133,26 +143,47 @@ export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: s
   });
   const res = await api(r.request.response_uri, { vp_token: vp });
   const presentationDigest = await C.sha256b64u(C.canonicalJson(vp));
+  const expected: C.ReceiptExpectation = { verifierId: r.request.client_id, service: r.request.purpose.service, presentationDigest };
   let receiptCheck: ReceiptCheck | undefined;
   let receiptWarning: string | undefined;
-  if (res.receipt) {
-    try {
-      const receipt = await C.verifyRegisteredReceipt(res.receipt, await registry(), new Date(), {
-        verifierId: r.request.client_id, service: r.request.purpose.service, presentationDigest,
-      });
+  let storageWarning: string | undefined;
+  if (res.receipt !== undefined && res.receipt !== null) {
+    const receiptHash = typeof res.receipt === 'string' && res.receipt.length <= 65536 ? await C.sha256b64u(res.receipt) : undefined;
+    const base = { at: new Date().toISOString(), ...(receiptHash ? { receiptHash } : {}) };
+    if (!plausibleReceipt(res.receipt)) {
+      receiptWarning = 'receipt.malformed';
+      receiptCheck = { ...base, state: 'invalid', code: receiptWarning };
+    } else {
+      // Persist the server's evidence before any network/signature check. Retention does not
+      // make it trusted: every History card and activity check still verifies it independently.
       if (!w.receipts.includes(res.receipt)) w.receipts = [res.receipt, ...w.receipts];
-      receiptCheck = { state: 'checked', at: new Date().toISOString(), receiptHash: await C.sha256b64u(res.receipt), receiptJti: receipt.jti };
-    } catch (e) {
-      receiptWarning = e instanceof C.ProtocolError ? e.code : 'receipt.invalid';
-      receiptCheck = { state: 'invalid', at: new Date().toISOString(), code: receiptWarning,
-        ...(typeof res.receipt === 'string' && res.receipt.length <= 65536 ? { receiptHash: await C.sha256b64u(res.receipt) } : {}) };
+      // Keep the request binding with the receipt even when its activity row is removed.
+      // These expectations come from the inspected request and actual presentation, never
+      // from unverified receipt fields. Preserve a previously recorded association on repeats.
+      w.receiptExpectations = { ...w.receiptExpectations, [receiptHash!]: w.receiptExpectations?.[receiptHash!] ?? expected };
+      try { await saveWallet(w); } catch { storageWarning = 'wallet.evidence_not_saved'; }
+      let reg: C.RegistrySnapshot | null;
+      try { reg = await registry(); } catch { reg = cachedRegistry(); }
+      if (!reg) {
+        receiptWarning = 'receipt.trust_unavailable';
+        receiptCheck = { ...base, state: 'unavailable', code: receiptWarning };
+      } else {
+        try {
+          const receipt = await C.verifyRegisteredReceipt(res.receipt, reg, new Date(), expected);
+          receiptCheck = { ...base, state: 'checked', receiptJti: receipt.jti };
+        } catch (e) {
+          receiptWarning = e instanceof C.ProtocolError ? e.code : 'receipt.invalid';
+          const unavailable = ['receipt.issuer_unknown', 'receipt.registry_invalid', 'receipt.key_invalid'].includes(receiptWarning);
+          receiptCheck = { ...base, state: unavailable ? 'unavailable' : 'invalid', code: receiptWarning };
+        }
+      }
     }
   } else if (res.status === 'verified') receiptWarning = 'receipt.missing';
-  let storageWarning: string | undefined;
   try {
     await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status, ...(r.onBehalf ? { on_behalf_of: r.onBehalf.bundle.principalName } : {}), ...(picked[0]?.pairwise ? { copy: 'pairwise' } : {}) });
     // A credential offer is never accepted silently: the resident chooses (acceptOffer).
     await saveWallet(w);
+    storageWarning = undefined; // The final save also recovers an earlier transient receipt write failure.
   } catch { storageWarning = 'wallet.evidence_not_saved'; }
   if (r.request.purpose.service) {
     const service = r.request.purpose.service;

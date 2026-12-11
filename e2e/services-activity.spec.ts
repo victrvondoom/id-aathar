@@ -241,10 +241,10 @@ test('legacy hints migrate without inventing evidence and cannot resurrect remov
   await expect(rowFor(page, other.ref)).toBeVisible();
   await page.goto('/wallet/kamla');
   page.once('dialog', (dialog) => dialog.accept());
-  const reloaded = page.waitForEvent('load');
   await page.getByRole('button', { name: 'Reset this demo wallet', exact: true }).click();
-  await reloaded;
-  await expect(page.getByRole('button', { name: 'Verify face & download' })).toBeVisible();
+  await expect(page.getByTestId('wallet-reset-result')).toHaveAttribute('data-state', 'complete');
+  await expect(page.getByTestId('wallet-reset-result')).toContainText('No replacement wallet has been created');
+  await expect(page.getByRole('button', { name: 'Verify face & download' })).toHaveCount(0);
   await page.goto('/activity?profile=kamla');
   await expect(page.getByTestId('activity-empty')).toBeVisible();
   await seed(second);

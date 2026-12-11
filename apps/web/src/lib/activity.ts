@@ -140,13 +140,19 @@ function cleanRecord(input: unknown): ServiceActivity {
 
 function open(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (error: unknown) => { if (!settled) { settled = true; reject(error); } };
     const r = indexedDB.open(DB, 2);
     r.onupgradeneeded = () => {
       for (const name of [STORE, REMOVED]) if (!r.result.objectStoreNames.contains(name)) r.result.createObjectStore(name, { keyPath: ['profile', 'ref'] }).createIndex('profile', 'profile');
     };
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error ?? new Error('Activity storage unavailable'));
-    r.onblocked = () => reject(new Error('Close another activity tab and try again'));
+    r.onsuccess = () => {
+      // An upgrade can finish after onblocked already rejected the caller's operation.
+      if (settled) { r.result.close(); return; }
+      settled = true; resolve(r.result);
+    };
+    r.onerror = () => fail(r.error ?? new Error('Activity storage unavailable'));
+    r.onblocked = () => fail(new Error('Close another activity tab and try again'));
   });
 }
 const announce = (profile: string) => window.dispatchEvent(new CustomEvent(ACTIVITY_EVENT, { detail: { profile } }));
@@ -155,30 +161,48 @@ async function mutate(profile: string, rid: string, change: (old: ServiceActivit
   profileId(profile); ref(rid);
   const d = await open();
   return new Promise((resolve, reject) => {
-    const tx = d.transaction([STORE, REMOVED], 'readwrite'), s = tx.objectStore(STORE);
+    const tx = d.transaction([STORE, REMOVED], 'readwrite'), s = tx.objectStore(STORE), markers = tx.objectStore(REMOVED);
+    const pruned: string[] = [];
     let result: ServiceActivity | undefined, failure: unknown;
-    const removed = tx.objectStore(REMOVED).get([profile, rid]);
+    const removed = markers.get([profile, rid]);
     removed.onsuccess = () => {
       if (removed.result) return; // a delayed observation or migration cannot resurrect a removed request
       const get = s.get([profile, rid]);
       get.onsuccess = () => {
-      try {
-        let old: ServiceActivity | undefined;
-        try { old = get.result ? cleanRecord(get.result) : undefined; } catch { /* isolate a corrupt local row */ }
-        const next = change(old);
-        if (!next) return;
-        result = cleanRecord(next);
-        s.put(result);
-        const all = s.index('profile').getAll(profile);
-        all.onsuccess = () => {
-          const rows = all.result as ServiceActivity[];
-          rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)) || String(b.ref).localeCompare(String(a.ref)));
-          for (const row of rows.slice(ACTIVITY_LIMIT)) if (typeof row.ref === 'string') s.delete([profile, row.ref]);
-        };
-      } catch (e) { failure = e; tx.abort(); }
+        try {
+          const inserting = get.result === undefined;
+          let old: ServiceActivity | undefined;
+          try { old = get.result ? cleanRecord(get.result) : undefined; } catch { /* isolate a corrupt local row */ }
+          const next = change(old);
+          if (!next) return;
+          result = cleanRecord(next);
+          s.put(result);
+          // Updating a check changes no record count. Keep its timestamp/event without sorting
+          // the whole profile on every poll; enforce capacity only when a key is newly inserted.
+          if (!inserting) return;
+          const all = s.index('profile').getAll(profile);
+          all.onsuccess = () => {
+            const rows = all.result as ServiceActivity[];
+            rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)) || String(b.ref).localeCompare(String(a.ref)));
+            const at = new Date().toISOString();
+            for (const row of rows.slice(ACTIVITY_LIMIT)) if (typeof row.ref === 'string') {
+              s.delete([profile, row.ref]);
+              markers.put({ profile, ref: row.ref, at });
+              pruned.push(row.ref);
+              if (row.ref === rid) result = undefined;
+            }
+            // The deletion and its marker commit together, including when a stale migration
+            // inserts an old record that is immediately beyond the retention limit.
+            if (pruned.length) pruneRemoved(markers, profile);
+          };
+        } catch (e) { failure = e; tx.abort(); }
       };
     };
-    tx.oncomplete = () => { d.close(); announce(profile); resolve(result); };
+    tx.oncomplete = () => {
+      d.close();
+      for (const removedRef of pruned) clearLegacy(profile, removedRef);
+      announce(profile); resolve(result);
+    };
     tx.onabort = tx.onerror = () => { d.close(); reject(failure ?? tx.error ?? new Error('Activity could not be saved')); };
   });
 }
@@ -243,6 +267,14 @@ function clearLegacy(profile: string, rid?: string): string[] {
   return refs;
 }
 
+/** Read before an IDB transaction; navigation hints are removed only after a successful commit. */
+function legacyReferences(profile: string): string[] {
+  try {
+    const all = JSON.parse(localStorage.getItem('pratinidhi.seva.last') ?? '{}') as Record<string, LastSevaRequest>;
+    return Object.values(all).filter((value) => value?.profile === profile && typeof value.ref === 'string' && REF.test(value.ref)).map((value) => value.ref);
+  } catch { return []; }
+}
+
 function pruneRemoved(store: IDBObjectStore, profile: string) {
   const all = store.index('profile').getAll(profile);
   all.onsuccess = () => {
@@ -254,22 +286,23 @@ function pruneRemoved(store: IDBObjectStore, profile: string) {
 
 export async function clearActivities(profile: string) {
   profileId(profile);
-  const legacy = clearLegacy(profile);
+  const cleared = new Set(legacyReferences(profile));
   const d = await open();
   await new Promise<void>((resolve, reject) => {
     const tx = d.transaction([STORE, REMOVED], 'readwrite'), s = tx.objectStore(STORE), removed = tx.objectStore(REMOVED);
     const at = new Date().toISOString();
-    for (const rid of legacy) removed.put({ profile, ref: rid, at });
+    for (const rid of cleared) removed.put({ profile, ref: rid, at });
     const cursor = s.index('profile').openCursor(profile);
     cursor.onsuccess = () => {
       const row = cursor.result;
       if (!row) { pruneRemoved(removed, profile); return; }
       const key = row.primaryKey as [string, string];
-      if (typeof key[1] === 'string') removed.put({ profile, ref: key[1], at });
+      if (typeof key[1] === 'string') { removed.put({ profile, ref: key[1], at }); cleared.add(key[1]); }
       row.delete(); row.continue();
     };
     tx.oncomplete = () => { d.close(); resolve(); }; tx.onabort = tx.onerror = () => { d.close(); reject(tx.error); };
   });
+  for (const rid of cleared) clearLegacy(profile, rid);
   announce(profile);
 }
 

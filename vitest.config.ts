@@ -20,6 +20,14 @@ export default defineConfig({
           testTimeout: 20000,
         },
       },
+      {
+        test: {
+          name: 'web',
+          root: './apps/web',
+          include: ['test/**/*.test.ts'],
+          environment: 'node',
+        },
+      },
     ],
   },
 });

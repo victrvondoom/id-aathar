@@ -52,10 +52,10 @@ function ReceiptStatus({ record }: { record: ServiceActivity }) {
   const { t } = useLang();
   const state = record.receiptCheck?.state;
   const hasReceiptReference = !!(record.observation?.data.consent || record.receiptCheck?.receiptHash);
-  const label = state === 'checked' ? t('Receipt signature checked', 'रसीद हस्ताक्षर जाँचा गया')
-    : state === 'invalid' ? t('Receipt verification failed', 'रसीद सत्यापन विफल')
-      : state === 'unavailable' ? t('Receipt check unavailable', 'रसीद जाँच उपलब्ध नहीं')
-        : state === 'missing' ? hasReceiptReference ? t('Receipt not on this device', 'रसीद इस उपकरण पर नहीं है') : t('No receipt yet', 'अभी रसीद नहीं है')
+  const label = state === 'checked' ? t('Last receipt check: passed', 'पिछली रसीद जाँच: सफल')
+    : state === 'invalid' ? t('Last receipt check: failed', 'पिछली रसीद जाँच: विफल')
+      : state === 'unavailable' ? t('Last receipt check: unavailable', 'पिछली रसीद जाँच: उपलब्ध नहीं')
+        : state === 'missing' ? hasReceiptReference ? t('Last receipt check: not on this device', 'पिछली रसीद जाँच: इस उपकरण पर नहीं मिली') : t('No receipt recorded', 'कोई रसीद दर्ज नहीं है')
           : record.observation?.data.consent ? t('Receipt not checked yet', 'रसीद अभी नहीं जाँची गई') : t('No receipt yet', 'अभी रसीद नहीं है');
   return <span data-testid="receipt-status" data-state={state ?? 'not-checked'}
     className={`chip text-xs ${state === 'checked' ? 'bg-teal-soft text-teal' : state === 'invalid' ? 'bg-sindoor-soft text-sindoor' : 'bg-[#f0eef5] text-[#4b4760]'}`}>{label}</span>;
@@ -262,8 +262,8 @@ export function ActivityPage() {
                 {status === 'awaiting-consent' && record.requestExpiresAt && <div><dt className="inline font-semibold">{t('Consent request expiry', 'सहमति अनुरोध की अवधि')}: </dt><dd className="inline"><DateLabel value={record.requestExpiresAt} /></dd></div>}
               </dl>
               <div className="mt-3"><ReceiptStatus record={record} /></div>
-              {record.receiptCheck?.at && <p className="mt-1 text-xs text-[#6b6780]">{t('Receipt last checked', 'रसीद की आख़िरी जाँच')}: <DateLabel value={record.receiptCheck.at} /></p>}
-              {record.receiptCheck?.state === 'checked' && <p className="mt-1 text-xs text-[#6b6780]">{t('Checked using a known verifier key and the saved receipt and policy references. This does not confirm an external service action.', 'ज्ञात सत्यापक कुंजी और सहेजी गई रसीद व नीति के संदर्भों से जाँच हुई। इससे किसी बाहरी सेवा कार्य की पुष्टि नहीं होती।')}</p>}
+              {record.receiptCheck?.at && <p className="mt-1 text-xs text-[#6b6780]" data-testid="receipt-check-recorded">{t('Check recorded', 'जाँच दर्ज हुई')}: <DateLabel value={record.receiptCheck.at} /></p>}
+              {record.receiptCheck?.state === 'checked' && <p className="mt-1 text-xs text-[#6b6780]">{t('This records a past signature check using a known verifier key and saved receipt and policy references. It does not confirm current trust or service completion.', 'यह ज्ञात सत्यापक कुंजी और सहेजी गई रसीद व नीति के संदर्भों से हुई पिछली हस्ताक्षर जाँच का रिकॉर्ड है। इससे वर्तमान विश्वसनीयता या सेवा पूरी होने की पुष्टि नहीं होती।')}</p>}
               {record.previousRef && <p className="mt-3 text-sm">{t('This is a fresh attempt. The previous request remains separate.', 'यह नया प्रयास है। पिछला अनुरोध अलग रहता है।')}{records.some((entry) => entry.ref === record.previousRef) && <Link className="ml-1 inline-flex items-center font-semibold text-violet underline" to={`/activity?${new URLSearchParams({ profile, ref: record.previousRef })}`}>{t('View previous', 'पिछला देखें')}</Link>}</p>}
               <div className="mt-4 flex flex-wrap gap-2">
                 <button className="btn-primary" data-testid="activity-open" aria-pressed={selectedRef === record.ref} onClick={() => setParams({ profile, ref: record.ref })}>{t('View details', 'विवरण देखें')}</button>
