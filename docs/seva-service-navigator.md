@@ -107,3 +107,7 @@ npm start
 ```
 
 Open `/services` on the local server. For the browser suite, set `PW_CHROMIUM` to an installed Chromium binary and run `npm run test:e2e`.
+
+## Follow-up: evidence and outcome
+
+The evidence/outcome view, the service-adapter boundary, the guided prerequisite return flow and the voice guide are described in [seva-evidence-outcome.md](seva-evidence-outcome.md). The validation numbers above are historical; current results are in that document.
