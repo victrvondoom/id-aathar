@@ -62,6 +62,15 @@ jobs:
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test --trace off
+      - name: Save activity screenshots for review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-activity-screenshots
+          path: |
+            docs/screenshots/28-service-activity-desktop.png
+            docs/screenshots/29-service-activity-mobile.png
+          if-no-files-found: ignore
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

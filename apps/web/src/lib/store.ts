@@ -33,9 +33,11 @@ function db(): Promise<IDBDatabase> {
 async function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   const d = await db();
   return new Promise((res, rej) => {
-    const r = fn(d.transaction('wallets', mode).objectStore('wallets'));
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
+    const transaction = d.transaction('wallets', mode), r = fn(transaction.objectStore('wallets'));
+    let result: T;
+    r.onsuccess = () => { result = r.result; };
+    transaction.oncomplete = () => { d.close(); res(result); };
+    transaction.onabort = transaction.onerror = () => { d.close(); rej(transaction.error ?? r.error); };
   });
 }
 
@@ -50,12 +52,18 @@ export async function loadWallet(profile: string, name: string): Promise<Wallet>
   await saveWallet(w);
   return w;
 }
+/** Read evidence without creating a new wallet or changing the selected resident. */
+export async function getStoredWallet(profile: string): Promise<Wallet | undefined> {
+  return tx<Wallet | undefined>('readonly', (s) => s.get(profile));
+}
 export async function saveWallet(w: Wallet) {
   await tx('readwrite', (s) => s.put(w));
   // Public contact card only (DID + name) so the demo's family profiles can find each other, like a scanned QR.
-  localStorage.setItem(`contact:${w.profile}`, JSON.stringify({ name: w.name, did: w.did }));
+  try { localStorage.setItem(`contact:${w.profile}`, JSON.stringify({ name: w.name, did: w.did })); } catch { /* auxiliary contact card only */ }
 }
 export async function resetWallet(profile: string) {
+  const { clearActivities } = await import('./activity');
+  await clearActivities(profile);
   await tx('readwrite', (s) => s.delete(profile));
   localStorage.removeItem(`contact:${profile}`);
 }

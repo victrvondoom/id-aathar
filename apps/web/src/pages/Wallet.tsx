@@ -9,6 +9,7 @@ import { clearDetour, loadDetour, safeReturn } from '../lib/seva';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
 import { Scan } from './Shop';
+import { ReceiptCard } from '../ui/ReceiptCard';
 
 const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
   kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
@@ -200,7 +201,7 @@ const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor
 
 function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void>; onUpgrade?: () => void }) {
   const { t, lang } = useLang();
-  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult; journey_ref?: string } | null>(null);
+  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult; journey_ref?: string; receipt_warning?: string; storage_warning?: string } | null>(null);
   const [cardAdded, setCardAdded] = useState(false);
   const nav = useNavigate();
   const service = r.request.purpose.service;
@@ -279,7 +280,11 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
         )}
         {done && (
           <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
-            {done.status === 'verified' ? t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।') : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
+            {done.status === 'verified' ? done.storage_warning
+              ? t('Shared and verified. Some evidence could not be saved on this device. Do not resend this request.', 'साझा और सत्यापित। कुछ प्रमाण इस उपकरण पर सहेजे नहीं जा सके। यह अनुरोध दोबारा न भेजें।')
+              : done.receipt_warning ? t('Shared and verified, but the receipt could not be checked. It was not added as trusted evidence.', 'साझा और सत्यापित, पर रसीद जाँची नहीं जा सकी। इसे विश्वसनीय प्रमाण के रूप में नहीं जोड़ा गया।')
+                : t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।')
+              : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
           </p>
         )}
         {done?.status === 'verified' && service && <p className="mt-2 rounded-xl bg-haldi-soft p-3 text-sm" data-testid="share-not-completed">{t('Verified is not the same as done: the service has not confirmed anything yet. Follow the status in Seva.', 'सत्यापित होना पूरा होना नहीं है: सेवा ने अभी कुछ पुष्टि नहीं की। सेवा में स्थिति देखें।')}</p>}
@@ -518,21 +523,17 @@ function Permissions({ w, profile, run, busy }: { w: W; profile: string; run: (l
 }
 
 function History({ w }: { w: W }) {
-  const { t, lang } = useLang();
+  const { t } = useLang();
   const [ok, setOk] = useState<null | boolean>(null);
   useEffect(() => { C.verifyLedger(w.ledger).then((r) => setOk(r.ok)); }, [w.ledger]);
   return (
     <div className="space-y-4">
       <p className={`chip ${ok ? 'bg-teal-soft text-teal' : 'bg-haldi-soft'}`}>{ok ? t('History is intact (hash-chained, tamper-evident)', 'इतिहास सुरक्षित है (हैश-श्रृंखला)') : '…'}</p>
+      <Link className="btn-ghost inline-flex" to={`/activity?profile=${encodeURIComponent(w.profile)}`}>{t('My services', 'मेरी सेवाएँ')} →</Link>
       {w.receipts.length > 0 && (
         <section className="card">
           <h2 className="text-lg font-bold">{t('Consent receipts (signed by the verifier)', 'सहमति रसीदें (सत्यापनकर्ता द्वारा हस्ताक्षरित)')}</h2>
-          <ul className="mt-2 space-y-2">{w.receipts.map((r) => { const p = C.peekReceipt(r); return (
-            <li key={p.jti} className="rounded-xl border border-line p-3">
-              <b>{p.verifier_name}</b> · {lang === 'hi' ? p.purpose.text_hi : p.purpose.text_en}
-              {p.purpose.service && <span className="mt-1 block break-all text-xs" data-testid="receipt-service">{t('Service policy', 'सेवा नीति')}: {p.purpose.service.id} · {p.purpose.service.policy_version} · {t('evidence of consent and verification, not of service completion', 'सहमति और सत्यापन का प्रमाण, सेवा पूरी होने का नहीं')}</span>}
-              <span className="block text-sm">{t('Received', 'प्राप्त')}: {p.data.map((d) => d.claims.map((c) => C.claimLabel(d.vct, c, lang)).join(', ')).join(' + ')} · {t('kept for', 'रखा जाएगा')} {p.retention.days} {t('days', 'दिन')} · {t('grievance', 'शिकायत')}: {p.grievance}</span>
-            </li>); })}</ul>
+          <ul className="mt-2 space-y-2">{w.receipts.map((r, index) => <ReceiptCard key={index} token={r} />)}</ul>
         </section>
       )}
       <ol className="card space-y-2">

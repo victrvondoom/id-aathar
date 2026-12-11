@@ -4,7 +4,7 @@
 
 > Demo only. The UIDAI and NHA issuers are **simulated**, and every resident, hospital, bank, shop and office is fictional. Not affiliated with UIDAI or NHA.
 
-## The five stories
+## The six stories
 
 | Story | What happens | Where |
 |---|---|---|
@@ -13,6 +13,7 @@
 | **3. Stolen phone, no signal** | Kamla's guardians move her Aadhaar to a new phone; the offline ration shop refuses the thief's phone and serves Kamla, QR to QR. Then 21 real attacks are run live. | `/shop`, `/attacks` |
 | **4. Real Aadhaar in** | Meena scans the UIDAI-signed Secure QR on her own Aadhaar card. Her phone checks the signature offline, she confirms her registered mobile with a one-time code, and her Aadhaar VC appears. A bank asks for more: one face check upgrades it. | `/wallet/meena`, `/raksha` |
 | **5. Seva: choose the errand first** | Pick a service, privately check which cards and fields it needs, resolve a missing card or assurance upgrade, then review the exact signed request in the wallet. The receipt records the policy used. Sahayak uses the same policies under its existing permission letters. | `/services`, `/agent` |
+| **6. My services: come back to your requests** | Keep separate attempts, inspect last-observed service status and checked receipts, and follow up without repeating consent. Saved observations remain available when live status cannot be read. | `/activity` |
 
 ## Seva: from an errand to the minimum evidence
 
@@ -43,7 +44,7 @@ After consent, Seva shows an **evidence and service status** panel with six sepa
 
 A device plan is visibly a dashed "preview · not verified". The outcome becomes **confirmed** only when the server holds a response from the service adapter. In this build that adapter is a clearly labelled **simulated** desk; you can set it to confirm, stay pending or fail. Failures come with recovery guidance.
 
-The panel links to the service ID, the policy version and digest, the request reference and the consent receipt (by `jti` and a SHA-256 the wallet checks locally). It exposes no claim values or tokens. Signed receipts are unchanged.
+The panel links to the service ID, policy version and digest, request reference and consent receipt. The wallet now checks the receipt's signature against a known registry key, its structure and expected context as well as its `jti` and SHA-256. It exposes no claim values or tokens. The signed receipt format is unchanged.
 
 The eye-appointment flow is now guided end to end:
 
@@ -56,6 +57,18 @@ The eye-appointment flow is now guided end to end:
 Reloads, declines, cancellation, profile switches and changed policies are all handled. A read-only English/Hindi **voice guide** reads status, needs and next steps using the browser's speech engines. It refuses to approve anything by voice. Details: [docs/seva-evidence-outcome.md](docs/seva-evidence-outcome.md).
 
 These are simulated services. A verification receipt does not prove an external appointment, payment or benefit was delivered; only a real service adapter could, and none is connected (see the doc for what a real integration needs). No paid model or new external service is needed. See the [implementation guide](docs/seva-service-navigator.md), [verified hackathon research and roadmap](docs/hackathon-research-2026-12-10.md), and [15-project source table](docs/hackathon-projects-2026-12-10.csv).
+
+### My services: history and safe follow-up
+
+Open **My services** from Seva, the home page or Wallet History. Its English/Hindi list retains up to **100 requests per resident on this device**, including multiple attempts at one service. Filters identify requests needing attention, waiting, or finished in their last observation.
+
+- **Refresh status** reads the existing journey; it never sends another presentation or repeats a service submission.
+- Offline or expired server references retain their previous observation with an explicit **last checked** time. A saved completion is historical, not a new live confirmation.
+- **Plan a fresh request** keeps the previous attempt and requires a fresh policy review and consent. Signed-request expiry is retained when the wallet reads the request.
+- Receipt badges distinguish checked, invalid, unavailable and missing evidence. Signature verification confirms receipt integrity within the configured registry trust model; it does not establish current authorization or external completion.
+- Local removal is an explicit choice. It does not cancel the service, withdraw consent or delete the signed receipt in the wallet. Resetting a demo wallet clears that resident's local activity too.
+
+The journal stores references and minimized observations in a separate IndexedDB database. It does not duplicate credential, presentation or receipt tokens, create a server-side resident index, or sync to another device. The profile selector is a demo grouping, not an authentication boundary. Details and the local/offline limits: [docs/service-activity.md](docs/service-activity.md).
 
 ## Blockchain ideas, adapted to Aadhaar
 
@@ -125,6 +138,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 | `/ovse` | Hospital desk: verifier sessions, chain of trust, transparency log |
 | `/agent` | Sahayak AI agent console |
 | `/services` | Seva: local service planning, minimal evidence, prerequisites and wallet handoff |
+| `/activity` | My services: private device history, checked receipts and explicit follow-up |
 | `/raksha` | Bank, pension office, ration shop, hospital, medical board, civil registry |
 | `/shop` | Offline ration-shop reader |
 | `/attacks` | Attack console |
@@ -189,7 +203,7 @@ The same suite black-box against a running server (start it with `PRATINIDHI_RAT
 API_BASE_URL=http://127.0.0.1:8798 npm run test:api:live
 ```
 
-438 unit, integration and API tests (132 core, 306 server) and 15 Playwright journeys, all run in CI (counts from the 11 December 2026 local run on the Seva evidence-and-outcome branch). CI also runs `npm audit`, the deep fuzz, the black-box run and a benchmark smoke run that fails if any attack gets through.
+479 unit, integration and API tests (173 core, 306 server) and 21 configured Playwright journeys. The unit suite, typecheck and production build passed locally on 11 December 2026 for My services. Browser results are reported by the PR's hosted CI: the local environment had no working Chromium binary and its download returned HTTP 403. CI also runs `npm audit`, the deep fuzz, the black-box run and the existing benchmark smoke gate.
 
 - **API (230 tests across 47 endpoints):**
   - **Route inventory:** the build fails if any route lacks a contract entry.
@@ -204,6 +218,7 @@ API_BASE_URL=http://127.0.0.1:8798 npm run test:api:live
 - **Core:** SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs, Raksha, status list, guardian sets, offline QR packing, Secure QR (decode, signature, tampering, mobile hash, `.cer` parsing), the 21-attack suite, the incremental Merkle log against a reference RFC 6962 implementation (every root, audit path and consistency proof up to 70 leaves), decompression bombs, strict token shapes, and Kavach against obfuscated scam text and lookalike verifiers with zero false alarms on the demo's real purposes.
 - **Server:** issuance → enrolment → delegation → agent → revoke; Raksha; guardian recovery and a thief's guardian swap; offline shop; security headers, body cap, demo gate, rate limits; Secure QR bridge (forged QR, photocopy lockout, one-time code mismatch / expiry / throttling, SMS hook, evidence, production mode); Host injection and DNS rebinding, cross-site POSTs, spoofed `X-Forwarded-For`, bounded tables and expiry, DID-auth replay, log proofs over HTTP; assurance (bank refuses a Secure-QR VC, accepts a face-verified one); state and lockouts surviving a restart.
 - **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade; Seva local-only planning, minimum bank request, false-age review and assurance upgrade; Seva composite journey (missing cards → chosen detour → return → approval → evidence → simulated confirmation, with reload and 360 px mobile), cancel/decline/profile switch, changed policy, simulated failure, and the voice guide's refusal to approve. Screenshots are in `docs/screenshots/`.
+- **Receipt inspection and activity:** 41 core receipt tests cover trusted key resolution, signature/shape checks, legacy compatibility and expected context. Six browser journeys cover separate same-service attempts, fresh consent, resident isolation, historical offline/expired observations, modified or malformed stored receipts, local removal, legacy migration/reset, delayed response ordering and 360 px layout. The new activity screenshots are retained as CI artifacts for visual review.
 
 ## Benchmarks
 

@@ -8,6 +8,7 @@ import { clearDetour, forgetLastRequest, loadDetour, loadLastRequest, saveDetour
 import { DimensionList, JourneyPanel } from '../ui/JourneyPanel';
 import { Shell } from '../ui/Shell';
 import { VoiceGuide } from '../ui/VoiceGuide';
+import { getActivity, migrateLegacyActivity, recordActivity } from '../lib/activity';
 
 const PROFILES = {
   kamla: { name: 'Kamla Devi', hi: 'कमला देवी' },
@@ -81,11 +82,13 @@ export function ServicesPage() {
   const detourHeading = useRef<HTMLHeadingElement>(null);
   const published = catalogue?.policies.find((p) => p.id === selectedId);
   // A request reference from the URL (after consent, or from the agent) or the last one made on this device.
-  const last = loadLastRequest(profile, selectedId);
-  const journeyRef = params.get('journey') ?? last?.ref ?? null;
+  const fresh = params.get('fresh') === '1';
+  const last = fresh ? null : loadLastRequest(profile, selectedId);
+  const journeyRef = fresh ? null : params.get('journey') ?? last?.ref ?? null;
   const resume = catalogue ? C.resumeSevaJourney(detour, profile, selectedId, catalogue.policies) : { kind: 'none' as const };
   const origin = detour && catalogue?.policies.find((p) => p.id === detour.originServiceId);
   useEffect(() => { if (detourAsk) detourHeading.current?.focus(); }, [detourAsk]);
+  useEffect(() => { void migrateLegacyActivity(profile).catch(() => {}); }, [profile]);
 
   useEffect(() => {
     let live = true;
@@ -137,13 +140,15 @@ export function ServicesPage() {
   };
   const startAgain = () => {
     forgetLastRequest(profile, selectedId); setJourneyView(null);
-    setParams({ profile, service: selectedId });
+    setParams({ profile, service: selectedId, fresh: '1', ...(journeyRef ? { previous: journeyRef } : {}) });
   };
 
   const review = async () => {
     if (!published || !plan || !catalogue?.enabled || busy || !['ready', 'needs-upgrade'].includes(plan.status)) return;
     setBusy(true); setRequestError('');
     try {
+      // Import the old navigation pointer before a new request replaces it.
+      await migrateLegacyActivity(profile).catch(() => {});
       const result = await api<ServiceRequest>(`/api/services/${encodeURIComponent(published.id)}/requests`, {
         policyVersion: published.version,
         policyDigest: plan.policyDigest,
@@ -152,6 +157,12 @@ export function ServicesPage() {
       if (result.policy_digest !== plan.policyDigest) throw new Error(t('The request does not match the policy you reviewed. Reload and try again.', 'अनुरोध आपकी देखी गई नीति से मेल नहीं खाता। दोबारा लोड करके प्रयास करें।'));
       // Remember the reference (not the token or any identity data) so a reload can resume this request.
       saveLastRequest({ profile, serviceId: published.id, ref: result.id, requestUri: result.request_uri, at: new Date().toISOString() });
+      const previous = params.get('previous');
+      const earlier = previous ? await getActivity(profile, previous).catch(() => undefined) : undefined;
+      await recordActivity({ profile, serviceId: published.id, ref: result.id, requestUri: result.request_uri,
+        policyVersion: published.version, policyDigest: result.policy_digest, verifierId: published.verifierId,
+        ...(earlier?.serviceId === published.id ? { previousRef: earlier.ref } : {}),
+      }).catch(() => {});
       if (detour?.profile === profile && detour.originServiceId === published.id) { clearDetour(); setDetour(null); }
       nav(`/wallet/${profile}?request_uri=${encodeURIComponent(result.request_uri)}`);
     } catch (e) { setRequestError(e instanceof Error ? e.message : String(e)); }
@@ -176,7 +187,10 @@ export function ServicesPage() {
             </select>
           </label>
         </div>
+        <Link className="btn-ghost mt-3 inline-flex" to={`/activity?profile=${profile}`}>{t('My services', 'मेरी सेवाएँ')} →</Link>
       </section>
+
+      {fresh && <p className="card mb-4 border-violet text-sm" role="status" data-testid="service-fresh-review">{t('This is a fresh plan. Earlier requests stay in My services. You will review and approve again before anything is shared.', 'यह नई योजना है। पुराने अनुरोध मेरी सेवाएँ में रहते हैं। कुछ साझा होने से पहले आप दोबारा समीक्षा और स्वीकृति देंगे।')}</p>}
 
       {loadError && <div role="alert" className="card mb-4 border-sindoor">
         <p className="font-semibold">{t('The service catalogue could not be loaded.', 'सेवाओं की सूची लोड नहीं हुई।')}</p>
@@ -201,7 +215,7 @@ export function ServicesPage() {
       </section>}
       {resume.kind === 'other-profile' && detour && <p className="card mb-5 text-sm" data-testid="seva-other-profile">{t(`A paused journey belongs to ${PROFILES[detour.profile as Profile]?.name ?? 'another resident'}. It is not used for ${PROFILES[profile].name}.`, `एक रुका हुआ काम ${PROFILES[detour.profile as Profile]?.hi ?? 'दूसरे निवासी'} का है। ${PROFILES[profile].hi} के लिए इसका उपयोग नहीं होता।`)}</p>}
 
-      {catalogue && journeyRef && <JourneyPanel key={journeyRef} rid={journeyRef} principalName={t(PROFILES[profile].name, PROFILES[profile].hi)}
+      {catalogue && journeyRef && <JourneyPanel key={`${profile}:${journeyRef}`} profile={profile} rid={journeyRef} principalName={t(PROFILES[profile].name, PROFILES[profile].hi)}
         walletReceipts={wallet?.receipts ?? []} requestUri={last?.ref === journeyRef ? last.requestUri : undefined}
         onOpenWallet={(uri) => nav(`/wallet/${profile}?request_uri=${encodeURIComponent(uri)}`)} onStartAgain={startAgain} onView={setJourneyView} />}
 
