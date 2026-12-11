@@ -12,6 +12,10 @@ import { meetsAssurance } from './oid4vp';
 import { VCT } from './catalog';
 import { peekJwt } from './jwt';
 import { splitSdJwt, verifyKeyBinding, verifySdJwt } from './sdjwt';
+
+/** Clock difference tolerated when an issuance time is a little in the future. */
+const CLOCK_SKEW_MS = 60_000;
+const isStatusListRef = (s: unknown): boolean => typeof (s as { status_list?: { idx?: unknown } } | null)?.status_list?.idx === 'number';
 import { verifyApprovals, verifyPresence } from './raksha';
 
 export interface VerifierProfile {
@@ -26,13 +30,35 @@ export interface VerifyEnv {
   resolveIssuerJwk: (iss: string, kid: string | undefined) => Promise<JWK>;
   issuerAccreditedFor: (iss: string, vct: string) => Promise<boolean>;
   /** Credential status (e.g. Aadhaar suspended). Return true when active. */
-  credentialActive?: (statusRef: unknown) => Promise<boolean>;
+  credentialActive?: (statusRef: unknown, iss: string) => Promise<boolean>;
+  /**
+   * For credentials minted at the moment they are shared (the Aadhaar App issues one per share): when the credential
+   * has no status-list reference, accept it only if the issuer signed an issuance time at most `maxAgeMs` ago.
+   */
+  freshInsteadOfStatus?: { maxAgeMs: number; issuedAt: (payload: Record<string, unknown>, claims: Record<string, unknown>) => Date | null };
   /** Reject credentials that carry no status reference (offline verifiers must be able to check revocation). */
   requireStatus?: boolean;
   /** Mandate registry. */
   mandateState: (jti: string) => Promise<{ registered: boolean; revoked: boolean; revokedBy?: string; uses: number; maxUses: number; dormant?: boolean }>;
   /** Know-your-agent registry. */
   agentRegistration: (did: string) => Promise<{ registered: boolean; name?: string; provider?: string }>;
+  /**
+   * Credential type for an issuer whose credentials carry no `vct` (UIDAI's Aadhaar SD-JWT has none). Only a
+   * registry entry may imply a type; the issuer must still be accredited for it.
+   */
+  impliedVct?: (iss: string) => Promise<string | null>;
+  /**
+   * Accept a presentation with no key binding (UIDAI: "optionally, verifiers may verify the device signature").
+   * Off by default. A bearer token proves only that the issuer signed it, not who presented it; it is reported
+   * as such and can never carry a delegation chain.
+   */
+  allowBearer?: boolean;
+  /**
+   * Drop disclosed claims the request did not ask for, and record that, instead of rejecting the presentation.
+   * The Aadhaar App adds companion claims (e.g. the local-script name with the name); the verifier keeps only
+   * what it asked for. Off by default: our own wallet never over-discloses, so there it is an error.
+   */
+  discardUnrequested?: boolean;
 }
 
 export interface Check {
@@ -101,14 +127,22 @@ export async function verifyPresentation(
       const v = await verifySdJwt(token, { resolveIssuerJwk: env.resolveIssuerJwk, now: env.now });
       pass('issuer_signature', `${q.id}: signed by ${v.payload.iss}`);
 
-      const vct = String(v.payload.vct ?? '');
+      const vct = String(v.payload.vct ?? '') || ((await env.impliedVct?.(v.payload.iss)) ?? '');
       if (!q.meta.vct_values.includes(vct)) throw new ProtocolError('vp.vct_mismatch', `${q.id}: unexpected credential type`);
       if (!(await env.issuerAccreditedFor(v.payload.iss, vct))) throw new ProtocolError('vp.issuer_not_accredited', `${v.payload.iss} may not issue ${vct}`);
       pass('issuer_accredited', `${q.id}: issuer accredited in trust registry`);
 
-      if (env.requireStatus && !v.payload.status) throw new ProtocolError('status.ref_invalid', `${q.id}: credential carries no revocation reference`);
-      if (env.credentialActive && v.payload.status) {
-        if (!(await env.credentialActive(v.payload.status))) throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
+      const fresh = env.freshInsteadOfStatus && !isStatusListRef(v.payload.status) ? env.freshInsteadOfStatus : null;
+      if (fresh) {
+        // Read before unrequested claims are discarded: the issuance time may be a disclosed claim.
+        const at = fresh.issuedAt(v.payload, v.claims);
+        const age = at ? env.now.getTime() - at.getTime() : NaN;
+        const mins = Math.round(fresh.maxAgeMs / 60_000);
+        if (!(age >= -CLOCK_SKEW_MS && age <= fresh.maxAgeMs)) throw new ProtocolError('status.ref_invalid', `${q.id}: no revocation reference the verifier can check, and the issuer did not sign an issuance time within the last ${mins} minutes`);
+        pass('credential_status', `${q.id}: no revocation reference; issued ${Math.max(0, Math.round(age / 1000))} s ago, inside the ${mins}-minute freshness window`);
+      } else if (env.requireStatus && !v.payload.status) throw new ProtocolError('status.ref_invalid', `${q.id}: credential carries no revocation reference`);
+      if (!fresh && env.credentialActive && v.payload.status) {
+        if (!(await env.credentialActive(v.payload.status, v.payload.iss))) throw new ProtocolError('vp.credential_inactive', `${q.id}: credential suspended or revoked by issuer`);
         pass('credential_status', `${q.id}: active`);
       }
       if (request.purpose.min_assurance && vct === VCT.AADHAAR) {
@@ -119,10 +153,19 @@ export async function verifyPresentation(
       if (!requiredClaimsSatisfied(q, v.disclosedNames)) throw new ProtocolError('vp.claims_missing', `${q.id}: requested claims not disclosed`);
       const requested = new Set(q.claims.map((c) => c.path[0]));
       const extra = v.disclosedNames.filter((n) => !requested.has(n));
-      if (extra.length) throw new ProtocolError('vp.claims_unrequested', `${q.id}: disclosed unrequested claims ${extra.join(', ')}`);
-      pass('claims_match_request', `${q.id}: ${v.disclosedNames.join(', ')}`);
+      if (extra.length && !env.discardUnrequested) throw new ProtocolError('vp.claims_unrequested', `${q.id}: disclosed unrequested claims ${extra.join(', ')}`);
+      for (const n of extra) delete v.claims[n];
+      pass('claims_match_request', `${q.id}: ${v.disclosedNames.filter((n) => requested.has(n)).join(', ')}`);
+      if (extra.length) pass('minimization', `${q.id}: discarded ${extra.length} claim(s) the request did not ask for: ${extra.join(', ')}`);
 
       const cnf = v.payload.cnf?.jwk;
+      // Bearer only for a single credential: a composite needs key binding to prove one holder behind both.
+      if (!v.kbJwt && env.allowBearer && request.dcql_query.credentials.length === 1) {
+        if (request.purpose.presence_required) throw new ProtocolError('presence.missing', 'This needs the holder to confirm in person; a bearer token cannot show that');
+        pass('bearer_presentation', `${q.id}: issuer-signed, but not bound to the presenter's key (bearer)`);
+        credentials.push({ queryId: q.id, vct, issuer: v.payload.iss, disclosed: v.claims });
+        continue;
+      }
       if (!cnf) throw new ProtocolError('vp.not_holder_bound', `${q.id}: credential has no holder key`);
       if (holderJwk && (await thumbprint(holderJwk)) !== (await thumbprint(cnf))) {
         throw new ProtocolError('vp.composite_holder_mismatch', 'Credentials belong to different holders');

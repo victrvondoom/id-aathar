@@ -17,12 +17,18 @@ const CHECK_LABEL: Record<string, [string, string]> = {
   agent_registered: ['AI agent registered', 'AI एजेंट पंजीकृत'],
   composite_binding: ['Aadhaar + Ayushman bound to same person', 'आधार + आयुष्मान एक ही व्यक्ति के'],
   use_consumed: ['Use recorded (no replay)', 'उपयोग दर्ज (दोबारा नहीं)'],
+  credential_status: ['Not suspended or revoked by the issuer', 'जारीकर्ता द्वारा निलंबित या रद्द नहीं'],
+  assurance: ['Identity checked strongly enough for this purpose', 'इस उद्देश्य के लिए पहचान पर्याप्त रूप से जाँची गई'],
+  principal_presence: ['The holder confirmed personally', 'धारक ने स्वयं पुष्टि की'],
+  minimization: ['Extra claims discarded, not stored', 'अतिरिक्त जानकारी हटाई गई, सहेजी नहीं'],
+  bearer_presentation: ['Issuer-signed, but not bound to the presenter (bearer)', 'जारीकर्ता-हस्ताक्षरित, पर प्रस्तुतकर्ता से बंधा नहीं'],
 };
 
 export function OvsePage() {
   const { t, lang } = useLang();
   const [qr, setQr] = useState('');
   const [link, setLink] = useState('');
+  const [uidaiLink, setUidaiLink] = useState('');
   const [sessions, setSessions] = useState<any[]>([]);
   const [log, setLog] = useState<any>(null);
   const load = () => { api('/api/ovse/ovse:drishti-eye-hospital/sessions').then(setSessions); api('/api/status/log').then(setLog); };
@@ -30,7 +36,13 @@ export function OvsePage() {
   const create = async () => {
     const s = await api('/api/ovse/ovse:drishti-eye-hospital/requests', { purpose: 'healthcare.appointment', claimSets: [['ResidentName', 'Dob'], ['ResidentName', 'AgeAbove75']], withPmjay: true });
     const url = `${location.origin}/wallet/kamla?request_uri=${encodeURIComponent(s.request_uri)}`;
-    setLink(url); setQr(await QRCode.toDataURL(url, { margin: 1, width: 240, color: { dark: '#1E1B2E' } }));
+    setLink(url); setUidaiLink(''); setQr(await QRCode.toDataURL(url, { margin: 1, width: 240, color: { dark: '#1E1B2E' } }));
+  };
+  // UIDAI's cross-device format: the QR the Aadhaar App scans (maadhaar.com link, RS256 JWT), answered at our callback.
+  const createUidai = async () => {
+    const s = await api('/api/ovse/ovse:drishti-eye-hospital/uidai-requests', { purpose: 'healthcare.appointment', claims: ['ResidentName', 'AgeAbove75'] });
+    setUidaiLink(s.link); setLink(`${location.origin}/wallet/kamla?request_uri=${encodeURIComponent(s.link)}`);
+    setQr(await QRCode.toDataURL(s.link, { margin: 1, width: 300, errorCorrectionLevel: 'L', color: { dark: '#1E1B2E' } }));
   };
   return (
     <Shell tone="ink" title={t('Drishti Eye Hospital — verifier desk (demo OVSE)', 'दृष्टि नेत्र अस्पताल — सत्यापन डेस्क (डेमो)')} subtitle={t('Registered OVSE · Jhunjhunu, Rajasthan · PM-JAY empanelled (fictional)', 'पंजीकृत OVSE · झुंझुनू, राजस्थान · PM-JAY (काल्पनिक)')}>
@@ -39,6 +51,8 @@ export function OvsePage() {
           <h2 className="text-lg font-bold">{t('Walk-in patient', 'आने वाला मरीज़')}</h2>
           <p className="text-[#4b4760]">{t('Asks for name + age band (≥75) + Ayushman ID. Never the full DOB if age band suffices.', 'नाम + आयु वर्ग (75+) + आयुष्मान आईडी। आयु वर्ग से काम चले तो पूरी जन्मतिथि नहीं।')}</p>
           <button className="btn-primary mt-3 w-full" onClick={create}>{t('Show QR to patient', 'मरीज़ को QR दिखाएँ')}</button>
+          <button className="btn-ghost mt-2 w-full" onClick={createUidai} data-testid="ovse-uidai">{t('Aadhaar App QR (UIDAI format)', 'आधार ऐप QR (UIDAI प्रारूप)')}</button>
+          {uidaiLink && <p className="mt-2 text-sm text-[#4b4760]">{t('Name + age band (≥75) only, in the request format the Aadhaar App scans. Pratinidhi answers it too.', 'केवल नाम + आयु वर्ग (75+), उस प्रारूप में जिसे आधार ऐप स्कैन करता है। प्रतिनिधि भी इसका उत्तर देता है।')}</p>}
           {qr && <img src={qr} alt={t('Verification request QR code', 'सत्यापन अनुरोध QR कोड')} className="mx-auto mt-4 rounded-xl border border-line" />}
           {link && <a href={link} target="_blank" rel="noreferrer" className="mt-2 block text-center text-violet underline" data-testid="ovse-link">{t("Open in Kamla's wallet", 'कमला के वॉलेट में खोलें')}</a>}
         </section>
@@ -49,7 +63,7 @@ export function OvsePage() {
             const r = s.result as C.VerificationResult;
             return (
               <article key={s.id} className={`card ${r.ok ? 'border-teal' : 'border-sindoor'}`} data-testid="ovse-session">
-                <p className={`text-lg font-bold ${r.ok ? 'text-teal' : 'text-sindoor'}`}>{r.ok ? t('Verified', 'सत्यापित') : t('Rejected', 'अस्वीकृत')}{s.meta?.booking && ` · ${s.meta.booking}`}</p>
+                <p className={`text-lg font-bold ${r.ok ? 'text-teal' : 'text-sindoor'}`}>{r.ok ? t('Verified', 'सत्यापित') : t('Rejected', 'अस्वीकृत')}{s.meta?.booking && ` · ${s.meta.booking}`}{s.meta?.mode === 'aadhaar-app' && <span className="chip ml-2 align-middle text-sm" data-testid="ovse-uidai-chip">{t('Aadhaar App format', 'आधार ऐप प्रारूप')}</span>}</p>
                 {r.actor?.kind === 'delegate' && (
                   <p className="mt-1">{t('Presented by', 'प्रस्तुतकर्ता')} <b>{r.actor.final.name}</b> {t('on behalf of the holder, via', 'धारक की ओर से, द्वारा')}: {r.actor.chain.map((l) => l.delegate.name).join(' → ')}</p>
                 )}

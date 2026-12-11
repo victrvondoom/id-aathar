@@ -4,6 +4,8 @@ Researched 2026-12-11, three days after the [PIB launch](https://www.pib.gov.in/
 
 **Method.** GitHub repository search (name, description, recent pushes) and code search for UIDAI spec identifiers (`AgeAbove75`, `maadhaar.com/openid`, `in.gov.uidai.aadhaar.1`, `pehchaan.uidai.gov.in`). READMEs were read from `raw.githubusercontent.com`. Web search covered LinkedIn, X and Reddit. Discord, private repositories and the ID'athon portal could not be searched.
 
+**Second pass, same day:** repositories pushed since 1 Dec 2026 and code search for the same identifiers found no new ID'athon 2.0 repository. The only new hits were unrelated "pehchaan" projects and DigiLocker-adjacent apps.
+
 **Confidence.** *Confirmed*: an official submission or repository names ID'athon 2.0. *Strong*: the team announces participation. *Probable*: several public signals point to it. *Unverified*: relevant work, but no link to 2.0. As of this date, no public repository names ID'athon 2.0.
 
 ## A. Repositories in the field
@@ -56,9 +58,10 @@ Ranked by observable implementation, Pratinidhi is ahead on lifecycle depth. No 
 |---|---|---|
 | Real wallets send the OID4VP response form-encoded with `state`. Our verifier refused that with 415 and ignored `state` | UIDAI staging format (sandboxapp); OpenID4VP 1.0 §8.2 | The response endpoint takes the standard form-encoded response and requires a matching `state`, checked before the request is claimed. The wallet now sends that format. Covered by contract tests and the browser journeys |
 | A "no signal" story needs the wallet itself to open offline | Shakti Yatra (offline ticketing), AYANWORKS (offline verification), UIDAI's own wallet-assignment criteria (offline PWA) | Installable app with a build-generated offline shell: the wallets and shop reader reload with no signal; API answers are never cached. New Playwright journey |
+| The Aadhaar App has its own cross-device format: a `maadhaar.com` QR, RS256 JWTs, `presentation_definition` and a `{txn, token}` callback. Its tokens carry no `vct` and often no key binding. We spoke only DCQL and ES256 | sandboxapp (UIDAI staging callback format), abee-narayan's verifier; UIDAI's OVSE documentation | Each desk shows the Aadhaar App QR and serves both calls. Desk RSA keys are in the trust registry, and each pinned key fixes its algorithm. Bearer tokens are off by default, unrequested claims are discarded, and a fresh issuance time stands in for a missing status list. UIDAI's sample token reaches the signature check. 36 unit and API tests plus an e2e test ([details](aadhaar-app-interop.md)) |
 
 **Still behind; next steps, in order of value:**
 
-1. **Presentation Exchange and RS256.** UIDAI's documented flows use `presentation_definition` / `presentation_submission`, and its sample tokens are RS256. Pratinidhi speaks DCQL and ES256 only (sandboxapp, abee-narayan's verifier).
+1. ~~**Presentation Exchange and RS256.**~~ *Done 2026-12-11.* Each desk now shows UIDAI's cross-device QR and answers the Aadhaar App's documented calls (RS256 QR JWT and request object, `presentation_definition`, `{txn, token}` callback). It verifies UIDAI's token shapes, including its published sample format. The Pratinidhi wallet answers the same QR. See [`aadhaar-app-interop.md`](aadhaar-app-interop.md). Not yet run against the real Aadhaar App, which needs OVSE onboarding.
 2. **ISO mdoc and the W3C Digital Credentials API.** This is how Google Wallet holds Aadhaar (multipaz, longfellow-zk).
 3. **ZK predicates** such as "age ≥ 18" without a signed claim (zkID; UIDAI lists BBS+ and Longfellow as work in progress).

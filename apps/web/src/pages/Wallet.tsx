@@ -171,7 +171,7 @@ export function WalletPage() {
       </div>}
       {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} onUpgrade={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), async () => {
         await ops.getAadhaar(w, p.resident);
-        setPending(await ops.loadRequest(w, `${new URL(pending.request.response_uri).origin}/api/ovse/requests/${pending.rid}/object`));
+        setPending(await ops.loadRequest(w, pending.uidai?.link ?? `${new URL(pending.request.response_uri).origin}/api/ovse/requests/${pending.rid}/object`));
       })} />}
       {offline && <OfflineSheet w={w} o={offline} onClose={() => setOffline(null)} />}
 
@@ -273,11 +273,11 @@ function PasteRequest({ onLoad }: { onLoad: (uri: string) => void }) {
   const { t } = useLang();
   const [v, setV] = useState('');
   return (
-    <form className="card" onSubmit={(e) => { e.preventDefault(); const m = v.match(/request_uri=([^&\s]+)/); onLoad(m ? decodeURIComponent(m[1]!) : v.trim()); }}>
+    <form className="card" onSubmit={(e) => { e.preventDefault(); const m = C.isUidaiLink(v.trim()) ? null : v.match(/request_uri=([^&\s]+)/); onLoad(m ? decodeURIComponent(m[1]!) : v.trim()); }}>
       <h2 className="text-lg font-bold">{t('Someone asking for your details?', 'कोई आपकी जानकारी माँग रहा है?')}</h2>
       <p className="mb-2 text-[#4b4760]">{t('Paste the link or scan the QR. Kavach checks it before anything is shared.', 'लिंक चिपकाएँ या QR स्कैन करें। कुछ भी साझा होने से पहले कवच इसे जाँचता है।')}</p>
       <label className="sr-only" htmlFor="req">{t('Request link', 'अनुरोध लिंक')}</label>
-      <input id="req" value={v} onChange={(e) => setV(e.target.value)} placeholder="openid4vp://?request_uri=…" className="w-full rounded-xl border border-line px-3" />
+      <input id="req" value={v} onChange={(e) => setV(e.target.value)} placeholder="openid4vp://?request_uri=… · https://maadhaar.com/openid?value=…" className="w-full rounded-xl border border-line px-3" />
       <button className="btn-ghost mt-2 w-full" disabled={!v}>{t('Check request', 'अनुरोध जाँचें')}</button>
     </form>
   );

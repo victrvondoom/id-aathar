@@ -16,6 +16,8 @@ export interface OvseRegistration {
   jwk: JWK;
   /** Origins its OID4VP `response_uri` may point to. Wallets refuse to send an answer anywhere else. */
   response_origins?: string[];
+  /** RS256 public key for the UIDAI Aadhaar App profile (its QR and request JWTs). Present once the key exists. */
+  uidai_jwk?: JWK;
 }
 
 export interface IssuerRegistration {
@@ -24,6 +26,8 @@ export interface IssuerRegistration {
   vcts: string[];
   jwks: JWK[];
   simulated: boolean;
+  /** Its credentials may omit `vct` (UIDAI's Aadhaar SD-JWT); they are then of its only accredited type. */
+  vct_implied?: boolean;
 }
 
 export interface AgentRegistration {
