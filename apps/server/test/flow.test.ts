@@ -52,7 +52,7 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     const { a, request } = await present(s, [{ vct: C.VCT.AADHAAR, sdJwt: aadhaar }]);
     expect(a.canShare).toBe(true);
     const vp = await C.buildVpToken({ request, key: kamla.privateKey, now: new Date(), selections: a.plan.map((p) => ({ queryId: p.queryId, sdJwt: aadhaar, claims: p.claims })) });
-    const r = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } });
+    const r = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp, state: request.state } });
     expect(r.json.status).toBe('verified');
     expect(r.json.offer).toBeTruthy();
     pmjay = await issue(r.json.offer, C.SIM_ISSUERS.NHA);
@@ -60,11 +60,11 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
 
   it('junk posted to a public request_uri does not burn the session', async () => {
     const s = (await call('/api/ovse/ovse:nha-enrolment/requests', { body: { purpose: 'issuance.pmjay_enrolment', claimSets: [['ResidentName', 'AgeAbove75']] } })).json;
-    const junk = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: { aadhaar: ['garbage~'] } } });
-    expect(junk.json.status).toBe('rejected');
     const { a, request } = await present(s, [{ vct: C.VCT.AADHAAR, sdJwt: aadhaar }]);
+    const junk = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: { aadhaar: ['garbage~'] }, state: request.state } });
+    expect(junk.json.status).toBe('rejected');
     const vp = await C.buildVpToken({ request, key: kamla.privateKey, now: new Date(), selections: a.plan.map((p) => ({ queryId: p.queryId, sdJwt: aadhaar, claims: p.claims })) });
-    const [r1, r2] = await Promise.all([call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } }), call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } })]);
+    const [r1, r2] = await Promise.all([call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp, state: request.state } }), call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp, state: request.state } })]);
     expect([r1.json.status, r2.json.error].sort()).toEqual(['session.used', 'verified']);
   });
 

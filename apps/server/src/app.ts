@@ -44,6 +44,10 @@ export function statusFor(code: string): 400 | 401 | 403 | 404 | 405 | 413 | 415
   return 400;
 }
 
+/** OID4VP direct_post response endpoint: the only API route that also accepts application/x-www-form-urlencoded. */
+export const DIRECT_POST_PATH = /^\/api\/ovse\/requests\/[^/]+\/response$/;
+const contentType = (c: Context) => (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+
 export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean; persist?: boolean }) {
   const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
   const now = opts.now ?? (() => new Date());
@@ -214,11 +218,13 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return { id, request_uri: `${base}/api/ovse/requests/${id}/object`, link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(`${base}/api/ovse/requests/${id}/object`)}` };
   }
 
-  async function handleResponse(sid: string, vp: C.VpToken) {
+  async function handleResponse(sid: string, vp: C.VpToken, state: string) {
     const s = sessions.get(sid);
     if (!s) throw new C.ProtocolError('session.unknown');
     if (s.status !== 'pending') throw new C.ProtocolError('session.used', 'This request was already answered');
     if (s.request.exp * 1000 < now().getTime()) throw new C.ProtocolError('session.expired');
+    // Checked before the session is claimed, so a response meant for another request cannot burn this one.
+    if (state !== s.request.state) throw new C.ProtocolError('session.state_mismatch', 'state does not match this request');
     const reg = ovses.find((o) => o.id === s.ovse)!;
     s.status = 'processing'; // claimed synchronously: a concurrent response for the same nonce is refused above
     let result: C.VerificationResult;
@@ -322,9 +328,13 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   } }));
   // CSRF hardening: every API POST must declare a JSON body. Browsers cannot send application/json cross-site
   // without a CORS preflight (which this server never grants), so forms and text/plain beacons are refused here.
+  // One exception: the OID4VP direct_post endpoint, where OpenID4VP 1.0 (§8.2) has wallets POST the Authorization
+  // Response form-encoded, from any origin, by design. That response authenticates itself (single-use nonce, holder
+  // key binding, state), so a cross-site form gains nothing there.
   app.use('/api/*', async (c, next) => {
     if (c.req.method !== 'POST') return next();
-    const ct = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    const ct = contentType(c);
+    if (ct === 'application/x-www-form-urlencoded' && DIRECT_POST_PATH.test(c.req.path)) return next();
     if (ct !== 'application/json') return c.json({ error: 'request.content_type', message: 'Send the body as application/json' }, 415);
     return next();
   });
@@ -458,8 +468,20 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return c.body(s.jwt, 200, { 'content-type': 'application/oauth-authz-req+jwt' });
   });
   app.post('/api/ovse/requests/:rid/response', async (c) => {
-    const { vp_token } = await body(c, z.object({ vp_token: z.record(z.array(z.string().max(200_000)).max(1)), state: z.string().optional() }));
-    const s = await handleResponse(c.req.param('rid'), vp_token);
+    // OID4VP 1.0 Authorization Response: form-encoded (the standard: vp_token is a JSON string) or, for older
+    // clients, a JSON body. state is required because every request object carries one (RFC 6749 §4.1.2).
+    const schema = z.object({ vp_token: z.record(z.array(z.string().max(200_000)).max(1)), state: z.string().max(64) });
+    let b: z.infer<typeof schema>;
+    if (contentType(c) === 'application/x-www-form-urlencoded') {
+      const f = new URLSearchParams(await c.req.text());
+      const dup = ['vp_token', 'state'].filter((k) => f.getAll(k).length > 1);
+      if (dup.length) throw new C.ProtocolError('request.invalid', `Repeated parameter: ${dup.join(', ')}`);
+      const raw = f.get('vp_token');
+      let vp: unknown;
+      try { vp = raw === null ? undefined : JSON.parse(raw); } catch { throw new C.ProtocolError('request.malformed_json', 'vp_token is not valid JSON'); }
+      b = schema.parse({ vp_token: vp, state: f.get('state') ?? undefined });
+    } else b = await body(c, schema);
+    const s = await handleResponse(c.req.param('rid'), b.vp_token, b.state);
     return c.json({ status: s.status, result: s.result, receipt: s.receipt, offer: s.offer });
   });
   app.get('/api/ovse/requests/:rid', (c) => {
@@ -817,7 +839,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       selections: a.plan.map((p) => ({ queryId: p.queryId, sdJwt: held.find((h) => h.vct === p.vct)!.sdJwt, claims: p.claims })),
     });
     trace.push({ step: 'Present on behalf of principal', detail: `Shared only: ${a.plan.map((p) => p.claims.map((cl) => C.claimLabel(p.vct, cl)).join(', ')).join(' + ')}`, ok: true });
-    const done = await handleResponse(sess.id, vp);
+    const done = await handleResponse(sess.id, vp, s.request.state);
     trace.push({ step: 'OVSE verdict', detail: done.status === 'verified' ? `Verified. Booked: ${slot}. Consent receipt issued; ${bundle.principalName} notified.` : `Rejected: ${done.result?.error?.message}`, ok: done.status === 'verified' });
     return { instruction, ok: done.status === 'verified', trace, session: sess.id, ts: now().toISOString() };
   }

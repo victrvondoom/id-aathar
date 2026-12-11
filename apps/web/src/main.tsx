@@ -11,6 +11,11 @@ import { RakshaPage } from './pages/Raksha';
 import { ShopPage } from './pages/Shop';
 import { AttacksPage } from './pages/Attacks';
 
+// Offline shell (production builds only): wallets and the shop reader open with no signal after one visit.
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch((e) => console.warn('[pratinidhi] offline mode unavailable', e)));
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <LangProvider>

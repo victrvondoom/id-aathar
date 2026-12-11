@@ -1,5 +1,5 @@
 import * as C from '@pratinidhi/core';
-import { api } from './api';
+import { api, directPost } from './api';
 import { log, saveWallet, type StoredCredential, type Wallet } from './store';
 
 const PREAUTH = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
@@ -129,7 +129,7 @@ export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: s
     chain: r.onBehalf?.bundle.chain, ...extras,
     selections: r.assessment.plan.map((p, i) => ({ queryId: p.queryId, sdJwt: picked[i]!.sdJwt, claims: p.claims })),
   });
-  const res = await api(r.request.response_uri, { vp_token: vp });
+  const res = await directPost(r.request.response_uri, vp, r.request.state);
   if (res.receipt) w.receipts = [res.receipt, ...w.receipts];
   await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status, ...(r.onBehalf ? { on_behalf_of: r.onBehalf.bundle.principalName } : {}), ...(picked[0]?.pairwise ? { copy: 'pairwise' } : {}) });
   if (res.offer) await receiveCredential(w, res.offer, C.SIM_ISSUERS.NHA);

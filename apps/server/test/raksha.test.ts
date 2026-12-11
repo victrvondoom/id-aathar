@@ -43,7 +43,7 @@ describe('Raksha end-to-end', async () => {
   const asDelegate = async (s: Awaited<ReturnType<typeof session>>, m: { jwt: string }, extra: { approvals?: string[]; presence?: string } = {}) => {
     const sd = await C.selectDisclosures(aadhaar, s.claims);
     const vp = await C.buildVpToken({ request: s.request, key: ravi.privateKey, now: clock, chain: [m.jwt], selections: [{ queryId: 'aadhaar', sdJwt: sd, claims: s.claims }], ...extra });
-    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp })).json;
+    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp, state: s.request.state })).json;
   };
   const inbox = async (k: C.SigningKey) => (await call(`/api/inbox?auth=${encodeURIComponent(await auth(k, 'pratinidhi:inbox'))}`)).json as Array<{ kind: string; data: any }>;
 
@@ -125,7 +125,7 @@ describe('Raksha: incapacity switch', async () => {
     const s = (await call('/api/ovse/ovse:aravali-kisan-bank/requests', { purpose: 'banking.document_collection', claimSets: [['ResidentName', 'ResidentImage', 'MaskedUID']] })).json;
     const request = (C.peekJwt(await Promise.resolve(app.request(s.request_uri)).then((r) => r.text()), 'req').payload as unknown as C.RequestObject);
     const vp = await C.buildVpToken({ request, key: ravi.privateKey, now: clock, chain: [m.jwt], selections: [{ queryId: 'aadhaar', sdJwt: aadhaar, claims: ['ResidentName', 'ResidentImage', 'MaskedUID'] }] });
-    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp })).json;
+    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp, state: request.state })).json;
   }
 
   it('stays dormant while Kamla checks in; activates after 30 silent days', async () => {

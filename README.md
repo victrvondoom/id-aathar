@@ -97,10 +97,11 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 
 ## Security and standards
 
-- **Standards:** SD-JWT VC with UIDAI claim names (`ResidentName`, `AgeAbove75`, …), OID4VCI pre-authorised code with proof of possession and batch issuance, OID4VP request-by-reference with DCQL `claim_sets` and `direct_post`, `did:jwk`, ES256, IETF Token Status List.
+- **Standards:** SD-JWT VC with UIDAI claim names (`ResidentName`, `AgeAbove75`, …), OID4VCI pre-authorised code with proof of possession and batch issuance, OID4VP request-by-reference with DCQL `claim_sets` and a spec-conformant `direct_post` (form-encoded `vp_token` + `state`, as OpenID4VP 1.0 §8.2 has standard wallets send it; JSON also accepted), `did:jwk`, ES256, IETF Token Status List.
 - **Keys:** wallet keys are non-extractable WebCrypto keys in IndexedDB. Permission letters travel through an AES-GCM drop whose key is in the URL fragment, so the relay only sees ciphertext.
 - **Hardening:** CSP and security headers, 256 KiB body cap, per-client rate limits (stricter on recovery, issuance and authority endpoints), demo-only endpoints behind `PRATINIDHI_DEMO`, non-root Docker image, GitHub Actions CI.
-- **API contract:** every API `POST` must be `application/json` (else 415), so cross-site forms and `text/plain` beacons cannot reach a handler. Every error is `{ error: "<dotted.code>", message, fields? }` with a status taken from the code: 400 refused, 401 bad DID-auth or token, 403 demo off, 404 unknown resource or route, 405 wrong method (with `Allow`), 413 body too large, 415 wrong content type, 429 rate limit or Secure QR lockout. Unknown `/api` paths never fall through to the web app's HTML, and unexpected exceptions are logged but answered as a bare `server.error`, without internals.
+- **Offline shell:** a service worker (generated at build with the exact file list) lets the wallets and the shop reader open and reload with no signal after one visit; the app is installable (web manifest). API answers are never cached, so status and revocation are always live or explicitly cached by the reader.
+- **API contract:** every API `POST` must be `application/json` (else 415), so cross-site forms and `text/plain` beacons cannot reach a handler. The one exception is the OID4VP response endpoint, which also takes the standard form-encoded response; it authenticates the response itself (single-use nonce, holder key binding, `state` checked before the request is claimed). Every error is `{ error: "<dotted.code>", message, fields? }` with a status taken from the code: 400 refused, 401 bad DID-auth or token, 403 demo off, 404 unknown resource or route, 405 wrong method (with `Allow`), 413 body too large, 415 wrong content type, 429 rate limit or Secure QR lockout. Unknown `/api` paths never fall through to the web app's HTML, and unexpected exceptions are logged but answered as a bare `server.error`, without internals.
 - **Durable state:** status list, credential index, permission letters, transparency log, guardians, recoveries, inboxes and Secure QR lockouts are written atomically to `DATA_DIR/state.json` after every write. Verifier sessions and relay drops are short-lived and are not kept.
 - **Privacy:** Secure QR data is checked on the device and only sent when the holder chooses to create the VC. The Sahayak planner is rule-based, every action it takes is still enforced by the mandate cryptography, and no personal data goes to any language model.
 
@@ -128,13 +129,14 @@ The same suite black-box against a running server (start it with `PRATINIDHI_RAT
 API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
 ```
 
-298 unit, integration and API tests and 6 Playwright journeys, all run in CI. CI also runs the deep fuzz and the black-box run.
+302 unit, integration and API tests and 7 Playwright journeys, all run in CI. CI also runs the deep fuzz and the black-box run.
 
-- **API (208 tests across 40 endpoints):**
+- **API (212 tests across 40 endpoints):**
   - **Route inventory:** the build fails if any route lacks a contract entry.
   - **Per endpoint:** documented status and error code for a bare request; JSON error shape; security headers; 405 + `Allow` for the wrong method; 400 `request.malformed_json` for broken JSON; 415 for `text/plain`, form and multipart bodies; 4xx for non-object JSON.
   - **Edges:** validation errors name the bad fields; length caps; 413 that does not poison keep-alive; no stack traces or paths in any error.
   - **DID-auth abuse:** replay, wrong audience, expired, swapped `iss`, `alg=none` and garbage, all 401.
+  - **OID4VP direct_post:** a form-encoded wallet response verifies; a wrong `state` is refused without burning the request; missing or repeated parameters and broken `vp_token` JSON are 400; forms stay 415 everywhere else.
   - **Races:** a pre-authorised code and an access token each redeem exactly once under parallel requests; junk posted to a live request does not burn it.
   - **Limits:** rate limit with `Retry-After`; `PRATINIDHI_DEMO=0` gate.
   - **Seeded fuzzer:** random near-miss and corrupted JSON, prototype-pollution payloads, hostile path params and query strings, junk `Authorization` headers. Invariants: never a 5xx, always the JSON error shape, `Object.prototype` untouched.
@@ -142,7 +144,7 @@ API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
 
 - **Core:** SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs, Raksha, status list, guardian sets, offline QR packing, Secure QR (decode, signature, tampering, mobile hash, `.cer` parsing), and the 11-attack suite.
 - **Server:** issuance → enrolment → delegation → agent → revoke; Raksha; guardian recovery and a thief's guardian swap; offline shop; security headers, body cap, demo gate, rate limits; Secure QR bridge (forged QR, photocopy lockout, evidence, production mode); assurance (bank refuses a Secure-QR VC, accepts a face-verified one); state and lockouts surviving a restart.
-- **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade. Screenshots are in `docs/screenshots/`.
+- **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade, offline shell (wallet and shop reload with no signal; no API answer cached). Screenshots are in `docs/screenshots/`.
 
 ## Known limits
 
@@ -160,4 +162,4 @@ API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
 | `apps/server` | Hono server: simulated issuers and Secure QR bridge, trust registry, verifiers, mandate status and log, relay, inbox, Sahayak agent |
 | `apps/web` | React wallet, verifier desks, agent console, Raksha desk, offline shop, attack console |
 | `e2e` | Playwright journeys |
-| `docs` | Pitch, screenshots, design rationale (`docs/superpowers/specs/`) |
+| `docs` | Pitch, screenshots, design rationale (`docs/superpowers/specs/`), competitor analysis (`docs/competitors.md`) |
