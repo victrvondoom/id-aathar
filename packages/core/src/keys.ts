@@ -55,6 +55,54 @@ export async function importPublicJwk(jwk: JWK): Promise<CryptoKey> {
   return (await importJWK(normalizePublicJwk(jwk), ALG)) as CryptoKey;
 }
 
+/**
+ * RS256 keys exist only for UIDAI interoperability: the Aadhaar App profile requires verifiers to sign their
+ * QR and request JWTs with RS256, and UIDAI's published sample Aadhaar SD-JWT is RS256. Wallet, holder,
+ * mandate and KB-JWT keys remain P-256 only.
+ */
+export const RSA_ALG = 'RS256' as const;
+const RSA_MIN_MODULUS_BYTES = 256; // 2048 bits
+
+export interface RsaSigningKey {
+  privateKey: CryptoKey;
+  publicJwk: JWK;
+  kid: string;
+}
+
+/** Keep only the public members of an RSA JWK. Rejects short moduli and keys that are not RSA. */
+export function normalizeRsaPublicJwk(jwk: JWK): JWK {
+  if (jwk?.kty !== 'RSA' || typeof jwk.n !== 'string' || typeof jwk.e !== 'string') {
+    throw new ProtocolError('key.unsupported', 'Expected an RSA public key');
+  }
+  let modulus: Uint8Array;
+  try { modulus = b64u.decode(jwk.n); } catch { throw new ProtocolError('key.unsupported', 'RSA modulus is not base64url'); }
+  const significant = modulus[0] === 0 ? modulus.length - 1 : modulus.length;
+  if (significant < RSA_MIN_MODULUS_BYTES) throw new ProtocolError('key.unsupported', 'RSA keys must be at least 2048 bits');
+  return { e: jwk.e, kty: 'RSA', n: jwk.n };
+}
+
+export async function generateRsaSigningKey(): Promise<RsaSigningKey & { privateJwk: JWK }> {
+  const { privateKey } = await generateKeyPair(RSA_ALG, { modulusLength: 2048, extractable: true });
+  const privateJwk = await exportJWK(privateKey);
+  return { ...(await rsaSigningKeyFromPrivateJwk(privateJwk)), privateJwk };
+}
+
+export async function rsaSigningKeyFromPrivateJwk(privateJwk: JWK): Promise<RsaSigningKey> {
+  if (!privateJwk.d) throw new ProtocolError('key.not_private', 'JWK has no private component');
+  const publicJwk = normalizeRsaPublicJwk(privateJwk);
+  const kid = await calculateJwkThumbprint(publicJwk, 'sha256');
+  return { privateKey: (await importJWK(privateJwk, RSA_ALG)) as CryptoKey, publicJwk: { ...publicJwk, alg: RSA_ALG, kid }, kid };
+}
+
+export async function importRsaPublicJwk(jwk: JWK): Promise<CryptoKey> {
+  return (await importJWK(normalizeRsaPublicJwk(jwk), RSA_ALG)) as CryptoKey;
+}
+
+/** RFC 7638 thumbprint of a P-256 or RSA public key. */
+export async function anyThumbprint(jwk: JWK): Promise<string> {
+  return jwk?.kty === 'RSA' ? calculateJwkThumbprint(normalizeRsaPublicJwk(jwk), 'sha256') : thumbprint(jwk);
+}
+
 /** did:jwk — a self-certifying DID that is just the public key. */
 export function didFromJwk(jwk: JWK): string {
   return `did:jwk:${b64u.encode(JSON.stringify(normalizePublicJwk(jwk)))}`;

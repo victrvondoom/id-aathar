@@ -1,6 +1,6 @@
 import { decodeJwt, decodeProtectedHeader, jwtVerify, SignJWT, type JWK, type JWTHeaderParameters, type JWTPayload, type ProtectedHeaderParameters } from 'jose';
 import { ProtocolError, toProtocolError } from './errors';
-import { ALG, importPublicJwk } from './keys';
+import { ALG, importPublicJwk, importRsaPublicJwk, RSA_ALG } from './keys';
 
 export interface SignOptions {
   key: CryptoKey;
@@ -8,10 +8,12 @@ export interface SignOptions {
   kid?: string;
   /** Embed the public key in the header (used for OID4VCI proofs and self-signed requests). */
   jwk?: JWK;
+  /** RS256 only for UIDAI interoperability (see keys.ts); everything else is ES256. */
+  alg?: typeof ALG | typeof RSA_ALG;
 }
 
 export async function signJwt(payload: Record<string, unknown>, opts: SignOptions): Promise<string> {
-  const header: JWTHeaderParameters = { alg: ALG, typ: opts.typ };
+  const header: JWTHeaderParameters = { alg: opts.alg ?? ALG, typ: opts.typ };
   if (opts.kid) header.kid = opts.kid;
   if (opts.jwk) header.jwk = opts.jwk;
   return new SignJWT(payload as JWTPayload).setProtectedHeader(header).sign(opts.key);
@@ -23,6 +25,11 @@ export interface VerifyOptions {
   /** Seconds of clock skew tolerated for exp/nbf. */
   clockTolerance?: number;
   errorPrefix: string;
+  /**
+   * Also accept an RSA key (then RS256). The algorithm always follows the pinned key's type, never the token
+   * header, so a token cannot choose a weaker or different algorithm than the key it is checked against.
+   */
+  rsa?: boolean;
 }
 
 export async function verifyJwt<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -31,15 +38,16 @@ export async function verifyJwt<T extends Record<string, unknown> = Record<strin
   opts: VerifyOptions,
 ): Promise<{ payload: T; header: ProtectedHeaderParameters }> {
   let key: CryptoKey;
+  const alg = opts.rsa && publicJwk?.kty === 'RSA' ? RSA_ALG : ALG;
   try {
-    key = await importPublicJwk(publicJwk);
+    key = alg === RSA_ALG ? await importRsaPublicJwk(publicJwk) : await importPublicJwk(publicJwk);
   } catch (e) {
     throw toProtocolError(e, `${opts.errorPrefix}.key_invalid`);
   }
   try {
     const { payload, protectedHeader } = await jwtVerify(token, key, {
       typ: opts.typ,
-      algorithms: [ALG],
+      algorithms: [alg],
       currentDate: opts.now,
       clockTolerance: opts.clockTolerance ?? 60,
     });

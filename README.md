@@ -128,6 +128,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 3. **Stolen phone.** In Kamla's wallet, make Ravi and Meena her guardians. In a second browser profile, open Kamla's wallet and choose *Lost your old phone? Recover with family*; Ravi and Meena approve from their inboxes. `/shop` syncs, goes offline, refuses the old phone and serves the new one. Finish on `/attacks` → **Run all 21 attacks**.
 4. **Real Aadhaar in.** Meena's wallet → *Import from your Aadhaar Secure QR* → *Sample QR (demo signer)* → change one digit (refused), restore it → type the demo mobile shown → *Send code to my mobile* → type the code from the simulated SMS → *Verify code and create my Aadhaar VC*. Then `/raksha` → **Bank: open an account (KYC)** → *Create request* → *Open in Meena's wallet*: Kavach explains the bank needs a face-verified Aadhaar → *Upgrade with face check* → *Share these* → the desk shows *Verified*.
 5. **Seva.** Open Kamla's wallet and obtain a demo Aadhaar. Open `/services` → **Collect a bank passbook** → review the two requested fields → **Review in wallet** → inspect the service policy → **Share these**. The signed receipt is in History. Select **Book an eye appointment** for the guided composite journey: get the Aadhaar card, choose **Get a demo Ayushman card → Yes, get this card first**, approve the enrolment, tap **Add Ayushman card**, then **Return to the service you started**. Review and share, then **See evidence and service status** to watch the simulated desk acknowledge and confirm. Use "Demo setting: simulated service outcome" to see pending or failed outcomes. For the assurance path, import Meena's sample Secure QR, choose the bank service, then **Review required upgrade**.
+6. **Aadhaar App format.** Get Kamla's Aadhaar in her wallet, then on `/ovse` press *Aadhaar App QR (UIDAI format)*. The QR is the `maadhaar.com` link UIDAI's Aadhaar App scans. *Open in Kamla's wallet* answers it at the same UIDAI-style callback, and the desk shows the result tagged *Aadhaar App format*. See [`docs/aadhaar-app-interop.md`](docs/aadhaar-app-interop.md).
 
 ### Pages
 
@@ -135,7 +136,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 |---|---|
 | `/` | Landing page and story |
 | `/wallet/kamla`, `/wallet/ravi`, `/wallet/meena` | Resident wallets (each browser profile keeps its own non-extractable keys) |
-| `/ovse` | Hospital desk: verifier sessions, chain of trust, transparency log |
+| `/ovse` | Hospital desk: verifier sessions, chain of trust, transparency log; also shows the QR in the Aadhaar App's format |
 | `/agent` | Sahayak AI agent console |
 | `/services` | Seva: local service planning, minimal evidence, prerequisites and wallet handoff |
 | `/activity` | My services: private device history, checked receipts and explicit follow-up |
@@ -153,6 +154,9 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 | `DATA_DIR` | `./data` | Server keys, the demo Secure QR signer key, `state.json` |
 | `PRATINIDHI_DEMO` | `1` | `0` turns off simulated authority endpoints (death registration, medical board, reader certificates), the demo Secure QR signer and sample QRs |
 | `UIDAI_SECURE_QR_CERT` | unset | Comma-separated paths to UIDAI's Secure QR certificate(s) |
+| `UIDAI_VC_JWKS` | unset | JWKS file with UIDAI's Aadhaar VC signing key(s), RSA ≥ 2048 bits or P-256. Lets the desks verify real UIDAI tokens ([details](docs/aadhaar-app-interop.md)) |
+| `UIDAI_ALLOW_BEARER` | unset | `1` accepts Aadhaar App tokens without holder key binding (UIDAI's sample has none); never for composite or in-person purposes |
+| `UIDAI_AC` | `000` | `ac` value in Aadhaar App request objects |
 | `TRUST_PROXY` | `0` | Number of reverse proxies in front; the client is that many `X-Forwarded-For` hops from the right (a client-written header is never trusted) |
 | `STATUS_LIST_TTL_S` | `86400` | Validity of the signed status list; offline readers fail closed after it |
 | `PRATINIDHI_RATE_LIMIT` | `1` | `0` disables rate limits — only for API test rigs (`npm run test:api:live`); logs a warning |
@@ -160,6 +164,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 ## Security and standards
 
 - **Standards:** SD-JWT VC with UIDAI claim names (`ResidentName`, `AgeAbove75`, …), OID4VCI pre-authorised code with proof of possession and batch issuance, OID4VP request-by-reference with DCQL `claim_sets` and a spec-conformant `direct_post` (form-encoded `vp_token` + `state`, as OpenID4VP 1.0 §8.2 has standard wallets send it; JSON also accepted), `did:jwk`, ES256, IETF Token Status List.
+- **Aadhaar App format:** each desk can also show UIDAI's cross-device QR (`maadhaar.com` link with an RS256 JWT) and answers the app's documented GET and `{txn, token}` callback. It verifies UIDAI's own token shapes: RS256 pinned per key, no `vct`, bearer tokens off by default, unrequested claims discarded, and a fresh issuance time where there is no status list. See [`docs/aadhaar-app-interop.md`](docs/aadhaar-app-interop.md).
 - **Keys:** wallet keys are non-extractable WebCrypto keys in IndexedDB. Permission letters travel through an AES-GCM drop whose key is in the URL fragment, so the relay only sees ciphertext.
 - **Hardening:** see [`SECURITY.md`](SECURITY.md) for the threat model. In short:
   - **Host and origin:** only loopback, `PUBLIC_ORIGIN` and `ALLOWED_HOSTS` are answered (421 otherwise), and every signed URL is built from that checked origin, so a forged `Host` header can no longer redirect a hospital's signed request to an attacker (DNS rebinding and Host injection).
@@ -259,6 +264,7 @@ Measured with `npm run bench` on Intel(R) Xeon(R) Processor @ 2.10GHz (4 cores),
 - Face authentication is simulated, so `high` assurance is only as strong as that step. Which purposes need `high` is server policy, not yet a trust-registry field.
 - Real Secure QR photos are JPEG 2000, which Chrome cannot display; the preview omits the picture (the data is still carried).
 - Offline verification covers self-presentation only, not delegated presentations.
+- The Aadhaar App format follows UIDAI's documentation and published sample token but has not been run against the real Aadhaar App or UIDAI's staging environment (that needs OVSE onboarding). UIDAI's VC key must be supplied by hand (`UIDAI_VC_JWKS`).
 - Simulated authority endpoints have no operator login; turn them off with `PRATINIDHI_DEMO=0`.
 
 ## Layout

@@ -8,7 +8,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
-import { loadKeys, type ServerKeys } from './keys';
+import { loadKeys, loadUidaiRsaKeys, loadUidaiVcJwks, type ServerKeys } from './keys';
 import { claimsFromSecureQr, loadSecureQrTrust } from './secureqr';
 import { BoundedMap, clientAddress, hostPolicy, maskMobile, RateLimiter, sameBytes, sixDigitCode } from './security';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -22,6 +22,8 @@ type Session = {
   /** Service-adapter confirmation reference, set only after verification succeeded and the adapter answered. */
   action?: string;
   actionError?: string;
+  /** Aadhaar App profile (UIDAI cross-device flow): the QR it was opened with and the request object it is served. */
+  uidai?: { qrJwt: string; qr: C.UidaiQrClaims; requestJwt: string };
 };
 type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string; evidence?: Record<string, unknown>; assurance?: C.Assurance };
 type Recovery = { id: string; residentId: string; holder: string; newDid: string; newTp: string; approvals: string[]; status: 'pending' | 'approved'; offer?: string; createdAt: number; deactivated?: number };
@@ -70,6 +72,7 @@ export function statusFor(code: string): 400 | 401 | 403 | 404 | 405 | 413 | 415
   if (code === 'secureqr.otp_unavailable' || code === 'issuer.capacity' || code === 'status.registry_full') return 503;
   if (code === 'body.too_large') return 413;
   if (code.startsWith('didauth.') || code === 'issuer.token_invalid') return 401;
+  if (code === 'uidai.unauthorized' || code === 'uidai.client_unknown' || code === 'uidai.qr_invalid' || code.startsWith('uidai.qr.')) return 401;
   if (code.endsWith('.unknown')) return 404; // the resource named in the URL (session, ask, drop, ...) does not exist
   if (code.startsWith('server.')) return 500;
   return 400;
@@ -93,6 +96,10 @@ export interface AppOptions {
   trustProxy?: number;
   /** SMS gateway for Secure QR one-time codes. Without one, demo mode shows the code on screen; production refuses. */
   sms?: (to: string, text: string) => Promise<void>;
+  /** Aadhaar App profile: accept presentations without key binding (UIDAI_ALLOW_BEARER=1). Off by default. */
+  uidaiAllowBearer?: boolean;
+  /** Aadhaar App profile: JWKS file with UIDAI's Aadhaar VC signing keys (UIDAI_VC_JWKS). */
+  uidaiVcJwks?: string;
 }
 
 const envList = (v?: string) => (v ?? '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -105,6 +112,11 @@ export async function createApp(opts: AppOptions) {
   const policy = hostPolicy({ publicOrigin: opts.publicOrigin ?? (process.env.PUBLIC_ORIGIN || undefined), allowedHosts: opts.allowedHosts ?? envList(process.env.ALLOWED_HOSTS) });
   const trustProxy = opts.trustProxy ?? trustProxyHops(process.env.TRUST_PROXY);
   const keys: ServerKeys = await loadKeys(opts.dataDir);
+  // Aadhaar App profile (docs/aadhaar-app-interop.md): per-OVSE RS256 keys, UIDAI's VC keys when configured.
+  const uidaiKeys = await loadUidaiRsaKeys(opts.dataDir);
+  const uidaiVcJwks = await loadUidaiVcJwks(opts.uidaiVcJwks ?? process.env.UIDAI_VC_JWKS);
+  const uidaiAllowBearer = opts.uidaiAllowBearer ?? process.env.UIDAI_ALLOW_BEARER === '1';
+  const uidaiAc = (process.env.UIDAI_AC || '000').slice(0, 10);
   const secureQr = await loadSecureQrTrust(opts.dataDir, demo);
   const qrFails = new BoundedMap<string, number>({ ...LIMITS.qrLockouts, now: nowMs });
   const qrChallenges = new BoundedMap<string, QrChallenge>({ max: 5000, ttlMs: LIMITS.qrOtp.ttlMs, now: nowMs });
@@ -112,6 +124,7 @@ export async function createApp(opts: AppOptions) {
   const otpKey = await crypto.subtle.importKey('raw', crypto.getRandomValues(new Uint8Array(32)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const otpMac = async (challenge: string, code: string) => new Uint8Array(await crypto.subtle.sign('HMAC', otpKey, C.utf8(`${challenge}|${code}`)));
   const sessions = new BoundedMap<string, Session>({ ...LIMITS.sessions, now: nowMs });
+  const uidaiTxns = new BoundedMap<string, string>({ ...LIMITS.sessions, now: nowMs }); // QR state (= txn) → session id
   // Service-adapter boundary. Only a simulated desk exists in this build: there is no real hospital,
   // NHA, bank or pension endpoint, and none is invented. Two index entries per action (key and reference).
   const serviceActions = new BoundedMap<string, C.StoredSimulation>({ max: LIMITS.sessions.max * 2, ttlMs: LIMITS.sessions.ttlMs, now: nowMs });
@@ -189,6 +202,8 @@ export async function createApp(opts: AppOptions) {
   /** Purposes where the holder must personally sign even when a nominee submits (proof of life). */
   const PRESENCE_PURPOSES = new Set(['pension.life_certificate']);
   /** Bank KYC and high-value withdrawals need a face-authenticated Aadhaar VC; a Secure-QR VC is not enough. */
+  /** How long an Aadhaar App QR stays valid; also the freshness window for a token that has no status reference. */
+  const UIDAI_SESSION_TTL_S = 300;
   const HIGH_ASSURANCE_PURPOSES = new Set(['banking.document_collection', 'banking.high_value_withdrawal']);
   const ovseKey = { 'ovse:drishti-eye-hospital': keys.ovse.hospital, 'ovse:aravali-kisan-bank': keys.ovse.bank, 'ovse:nha-enrolment': keys.ovse.nha, 'ovse:rj-pension-office': keys.ovse.pension, 'ovse:fps-jhunjhunu-112': keys.ovse.fps, 'ovse:jhunjhunu-medical-board': keys.ovse.board } as Record<string, C.SigningKey>;
   const agentDid = C.didFromJwk(keys.agent.publicJwk);
@@ -196,16 +211,19 @@ export async function createApp(opts: AppOptions) {
     issuers: [
       { id: C.SIM_ISSUERS.UIDAI, name: 'UIDAI Aadhaar VC issuer (simulated)', vcts: [A], jwks: [keys.uidai.publicJwk], simulated: true },
       { id: C.SIM_ISSUERS.NHA, name: 'NHA Ayushman Bharat issuer (simulated)', vcts: [P], jwks: [keys.nha.publicJwk], simulated: true },
+      // UIDAI's real Aadhaar SD-JWT carries no vct; the spec names the issuer https://uidai.gov.in, the published sample "UIDAI".
+      ...(uidaiVcJwks.length ? ['https://uidai.gov.in', 'UIDAI'].map((id) => ({ id, name: 'UIDAI Aadhaar VC issuer', vcts: [A], jwks: uidaiVcJwks, simulated: false, vct_implied: true })) : []),
     ],
     ovses,
     agents: [{ id: 'agent:sahayak', did: agentDid, name: 'Sahayak AI', provider: 'Pratinidhi Labs (demo)', capabilities: ['healthcare.appointment', 'banking.document_collection'], status: 'active', human_in_loop: 'Principal notified on every use; payments always need human approval' }],
   };
   /** The registry as wallets see it: every OVSE answer must go back to this server's own origin. */
-  const registryFor = (base: string): C.RegistrySnapshot => ({ ...registry, ovses: ovses.map((o) => ({ ...o, response_origins: [base] })), log: { id: C.REGISTRY_ID, jwk: keys.registry.publicJwk } });
+  const registryFor = (base: string): C.RegistrySnapshot => ({ ...registry, log: { id: C.REGISTRY_ID, jwk: keys.registry.publicJwk },
+    ovses: ovses.map((o) => { const k = uidaiKeys.known(o.id); return { ...o, response_origins: [base], ...(k ? { uidai_jwk: k.publicJwk } : {}) }; }) });
   const issuerJwk = async (iss: string, kid?: string) => {
     const i = registry.issuers.find((x) => x.id === iss);
     let k: C.JWK | undefined;
-    for (const j of i?.jwks ?? []) if (!kid || j.kid === kid || (await C.thumbprint(j)) === kid) { k = j; break; }
+    for (const j of i?.jwks ?? []) if (!kid || j.kid === kid || (await C.anyThumbprint(j)) === kid) { k = j; break; }
     if (!k) throw new C.ProtocolError('registry.issuer_unknown', `Issuer ${iss} is not in the trust registry`);
     return k;
   };
@@ -262,7 +280,10 @@ export async function createApp(opts: AppOptions) {
     now: now(),
     resolveIssuerJwk: issuerJwk,
     issuerAccreditedFor: async (iss, vct) => !!registry.issuers.find((i) => i.id === iss && i.vcts.includes(vct)),
-    credentialActive: async (status) => {
+    impliedVct: async (iss) => { const i = registry.issuers.find((x) => x.id === iss && x.vct_implied); return i?.vcts.length === 1 ? i.vcts[0]! : null; },
+    credentialActive: async (status, iss) => {
+      // The local list holds only what this server issued; another issuer's index means nothing in it.
+      if (!registry.issuers.some((i) => i.id === iss && i.simulated)) throw new C.ProtocolError('status.unsupported', `This verifier cannot read ${iss}'s status list`);
       const idx = (status as Partial<C.StatusRef>)?.status_list?.idx;
       if (typeof idx !== 'number') throw new C.ProtocolError('status.ref_invalid', 'Credential has no status_list reference');
       return C.getStatus(statusBits, idx) === 0;
@@ -295,6 +316,48 @@ export async function createApp(opts: AppOptions) {
     });
     sessions.set(id, { id, ovse: ovseId, jwt, request, status: 'pending', createdAt: nowMs(), meta });
     return { id, request_uri: `${base}/api/ovse/requests/${id}/object`, link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(`${base}/api/ovse/requests/${id}/object`)}` };
+  }
+
+  /**
+   * Aadhaar App profile: the documented UIDAI cross-device flow. The desk shows https://maadhaar.com/openid?value=…;
+   * one endpoint serves the request object (GET) and the callback (POST), both authenticated by the QR JWT.
+   */
+  async function createUidaiSession(ovseId: string, purposeCode: string, claims: string[], base: string) {
+    const reg = ovses.find((o) => o.id === ovseId && o.status === 'active');
+    const key = ovseKey[ovseId];
+    if (!reg || !key) throw new C.ProtocolError('ovse.unknown');
+    const allowed = reg.purposes[purposeCode]?.[A];
+    if (!allowed) throw new C.ProtocolError('purpose.not_registered', `${reg.name} is not registered for ${purposeCode}`);
+    C.presentationDefinitionFor(claims); // only Aadhaar claim names
+    const outside = claims.filter((c) => !allowed.includes(c));
+    if (outside.length) throw new C.ProtocolError('scope.claims', `Not registered to ask for: ${outside.join(', ')}`);
+    const [en, hi] = PURPOSE_TEXT[purposeCode] ?? [C.purposeLabel(purposeCode), C.purposeLabel(purposeCode, 'hi')];
+    const nonce = crypto.randomUUID(), state = crypto.randomUUID(), endpoint = `${base}/api/uidai/openid`;
+    const { jwt, request } = await C.createRequestObject({
+      key: key.privateKey, kid: key.kid, clientId: reg.id, clientName: reg.name, category: reg.categories, state: reg.state, responseUri: endpoint,
+      dcql: { credentials: [C.claimsQuery(C.UIDAI_DESCRIPTOR_ID, A, [claims])] }, now: now(), ttlSeconds: UIDAI_SESSION_TTL_S, requestNonce: nonce, requestState: state,
+      // A UIDAI token states no assurance level, so a purpose that needs `high` is refused rather than assumed.
+      purpose: { code: purposeCode, text_en: en, text_hi: hi, ...(PRESENCE_PURPOSES.has(purposeCode) ? { presence_required: true } : {}), ...(HIGH_ASSURANCE_PURPOSES.has(purposeCode) ? { min_assurance: 'high' as const } : {}) },
+    });
+    const rsa = await uidaiKeys.get(reg.id);
+    const qr = await C.createUidaiQr({ key: rsa.privateKey, kid: rsa.kid, clientId: reg.id, endpoint, nonce, state, now: now(), ttlSeconds: UIDAI_SESSION_TTL_S });
+    const ro = await C.createUidaiRequestObject({ key: rsa.privateKey, kid: rsa.kid, qr: qr.claims, ac: uidaiAc, claims, callBack: endpoint, now: now(),
+      clientName: reg.name, purpose: request.purpose });
+    const id = C.randomId(9);
+    sessions.set(id, { id, ovse: reg.id, jwt, request, status: 'pending', createdAt: nowMs(), meta: { mode: 'aadhaar-app' }, uidai: { qrJwt: qr.jwt, qr: qr.claims, requestJwt: ro.jwt } });
+    uidaiTxns.set(state, id);
+    return { id, link: qr.link, value: qr.value, expires_at: qr.claims.exp };
+  }
+
+  /** The Aadhaar App authenticates both calls with the QR JWT it scanned (Authorization: Bearer). */
+  async function uidaiCaller(c: Context) {
+    const m = /^Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec((c.req.header('authorization') ?? '').trim());
+    if (!m) throw new C.ProtocolError('uidai.unauthorized', 'Send the QR JWT as a Bearer token');
+    const qr = await C.verifyUidaiQrJwt(m[1]!, async (id) => (ovses.some((o) => o.id === id && o.status === 'active') ? uidaiKeys.known(id)?.publicJwk ?? null : null), now());
+    const sid = uidaiTxns.get(qr.state);
+    const s = sid ? sessions.get(sid) : undefined;
+    if (!s?.uidai || s.uidai.qrJwt !== m[1] || s.ovse !== qr.client_id) throw new C.ProtocolError('session.unknown', 'No request matches this QR');
+    return { qr, s };
   }
 
   /** Shared policy execution for the resident navigator and the existing delegated agent. */
@@ -334,7 +397,10 @@ export async function createApp(opts: AppOptions) {
     const reg = ovses.find((o) => o.id === s.ovse)!;
     s.status = 'processing'; // claimed synchronously: a concurrent response for the same nonce is refused above
     let result: C.VerificationResult;
-    try { result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, env()); }
+    // The Aadhaar App adds companion claims and may not bind its token to a key; see VerifyEnv.
+    // The Aadhaar App mints a token per share: one issued within the session's lifetime stands in for a status check.
+    const venv = s.uidai ? { ...env(), discardUnrequested: true, allowBearer: uidaiAllowBearer, freshInsteadOfStatus: { maxAgeMs: UIDAI_SESSION_TTL_S * 1000, issuedAt: C.uidaiIssuedAt } } : env();
+    try { result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, venv); }
     catch (e) { s.status = 'pending'; throw e; } // a crash in verification must not leave the request stuck in 'processing'
     // Service planning is a local preview. Only verified issuer claims can satisfy a service policy.
     // Keep this before consumption and receipts: an unmet predicate must never spend a mandate use.
@@ -371,7 +437,8 @@ export async function createApp(opts: AppOptions) {
     s.status = result.ok ? 'verified' : 'pending';
     if (!result.ok) return { ...s, status: 'rejected' as const };
 
-    const principalRef = await C.sha256b64u(`${result.principalKeyThumbprint}|${reg.id}`);
+    // A bearer presentation has no holder key: its reference is one-off, never a linkable pseudonym.
+    const principalRef = await C.sha256b64u(result.principalKeyThumbprint ? `${result.principalKeyThumbprint}|${reg.id}` : `bearer|${result.presentationDigest}|${reg.id}`);
     const { jwt: receipt } = await C.createReceipt({
       iss: reg.id, verifier_name: reg.name, purpose: s.request.purpose,
       data: result.credentials.map((c) => ({ vct: c.vct, claims: Object.keys(c.disclosed) })),
@@ -528,7 +595,7 @@ export async function createApp(opts: AppOptions) {
   app.use('/api/*', limit('all', 1200));
   for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/demo/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
   // Endpoints that make the server keep something (a session, a drop, a log entry, an ask): a tighter budget.
-  for (const p of ['/api/ovse/*/requests', '/api/services/*/requests', '/api/scam/request', '/api/relay/drops', '/api/status/mandates', '/api/status/mandates/*', '/api/asks', '/api/asks/*', '/api/agent/*']) app.use(p, limit('create', 240, ['POST']));
+  for (const p of ['/api/ovse/*/requests', '/api/ovse/*/uidai-requests', '/api/uidai/openid', '/api/services/*/requests', '/api/scam/request', '/api/relay/drops', '/api/status/mandates', '/api/status/mandates/*', '/api/asks', '/api/asks/*', '/api/agent/*']) app.use(p, limit('create', 240, ['POST']));
   /** Simulator-only authority actions (civil registry, medical board, reader certs) are off when PRATINIDHI_DEMO=0. */
   const demoOnly = () => { if (!demo) throw new C.ProtocolError('demo.disabled', 'Simulated authority endpoint disabled (PRATINIDHI_DEMO=0)'); };
   /** Origin for every URL the server signs: PUBLIC_ORIGIN, or the request's Host after the allowlist check. */
@@ -701,6 +768,37 @@ export async function createApp(opts: AppOptions) {
   app.post('/api/ovse/:id/requests', async (c) => {
     const b = await body(c, z.object({ purpose: z.string().max(60), claimSets: z.array(z.array(z.string().max(40)).max(12)).min(1).max(4), withPmjay: z.boolean().optional() }));
     return c.json(await createSession(c.req.param('id'), b.purpose, b.claimSets, !!b.withPmjay, base(c)));
+  });
+  // Aadhaar App profile (UIDAI OpenID4VP cross-device flow)
+  app.post('/api/ovse/:id/uidai-requests', async (c) => {
+    const b = await body(c, z.object({ purpose: z.string().max(60), claims: z.array(z.string().max(40)).min(1).max(12) }));
+    return c.json(await createUidaiSession(c.req.param('id'), b.purpose, b.claims, base(c)));
+  });
+  app.get('/api/uidai/openid', async (c) => {
+    const { s } = await uidaiCaller(c);
+    // UIDAI documents "a JSON object containing a signed JWT"; RFC 9101 clients may ask for the bare JWT.
+    if ((c.req.header('accept') ?? '').includes('application/oauth-authz-req+jwt')) return c.body(s.uidai!.requestJwt, 200, { 'content-type': 'application/oauth-authz-req+jwt' });
+    return c.json({ request: s.uidai!.requestJwt });
+  });
+  app.post('/api/uidai/openid', async (c) => {
+    let txn = '';
+    try {
+      const { qr, s } = await uidaiCaller(c);
+      const b = await body(c, z.object({ txn: z.string().max(200), token: z.string().max(200_000) }));
+      txn = b.txn;
+      if (b.txn !== qr.state) throw new C.ProtocolError('uidai.txn_mismatch', 'txn does not match the scanned QR');
+      const done = await handleResponse(s.id, { [C.UIDAI_DESCRIPTOR_ID]: [C.normalizeUidaiToken(b.token)] }, b.txn);
+      const ok = done.status === 'verified';
+      // UIDAI's documented answer is {txn, responseCode, responseMsg}; the rest is for Pratinidhi's own wallet. A processed
+      // but rejected credential is HTTP 200 with a failure responseCode, as the OpenID4VP endpoint answers status 'rejected'.
+      return c.json({ txn, responseCode: ok ? '200' : C.uidaiResponseCode(done.result?.error?.code), responseMsg: ok ? 'Success' : done.result?.error?.message ?? 'Rejected',
+        status: done.status, result: done.result, receipt: done.receipt });
+    } catch (e) {
+      const code = e instanceof z.ZodError ? 'request.invalid' : (e as C.ProtocolError).code;
+      if (!code) throw e;
+      const message = e instanceof z.ZodError ? 'Body must be {txn, token}' : (e as Error).message;
+      return c.json({ txn, responseCode: C.uidaiResponseCode(code), responseMsg: message, error: code, message }, statusFor(code));
+    }
   });
   app.get('/api/ovse/requests/:rid/object', (c) => {
     const s = sessions.get(c.req.param('rid'));

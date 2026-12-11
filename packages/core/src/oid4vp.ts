@@ -88,6 +88,9 @@ export async function createRequestObject(args: {
   purpose: RequestPurpose;
   now: Date;
   ttlSeconds?: number;
+  /** Caller-chosen nonce and OAuth state (the Aadhaar App profile uses UUIDs); random by default. */
+  requestNonce?: string;
+  requestState?: string;
 }): Promise<{ jwt: string; request: RequestObject }> {
   const iat = epochSeconds(args.now);
   const request: RequestObject = {
@@ -97,8 +100,8 @@ export async function createRequestObject(args: {
     response_type: 'vp_token',
     response_mode: 'direct_post',
     response_uri: args.responseUri,
-    nonce: randomId(16),
-    state: randomId(12),
+    nonce: args.requestNonce ?? randomId(16),
+    state: args.requestState ?? randomId(12),
     dcql_query: args.dcql,
     purpose: args.purpose,
     client_metadata: { client_name: args.clientName, category: args.category, state: args.state },

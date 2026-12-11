@@ -1,5 +1,5 @@
 import * as C from '@pratinidhi/core';
-import { api, directPost } from './api';
+import { api, directPost, uidaiPost } from './api';
 import { log, saveWallet, type StoredCredential, type Wallet } from './store';
 import { getActivity, recordActivity, type ReceiptCheck } from './activity';
 import { registry, cachedRegistry } from './trust';
@@ -69,15 +69,35 @@ export interface LoadedRequest {
   rid: string; held: Held[];
   /** Acting for someone else under a held mandate. */
   onBehalf?: { bundle: C.MandateBundle; jti: string; mandate: C.MandatePayload };
+  /** Opened from an Aadhaar App (UIDAI format) link: answered at its callback as {txn, token}. */
+  uidai?: { link: string; qrJwt: string };
 }
 const ridOf = (r: C.RequestObject) => r.response_uri.match(/\/requests\/([^/]+)\/response/)?.[1] ?? '';
 
-export async function loadRequest(w: Wallet, requestUri: string): Promise<LoadedRequest> {
-  const u = new URL(requestUri, location.origin);
+/** An Aadhaar App QR: its RS256 JWT and request object must both verify against the desk's registered UIDAI-format key. */
+async function openUidaiLink(link: string, reg: C.RegistrySnapshot) {
+  const qrJwt = await C.decodeUidaiQrValue(C.parseUidaiDeepLink(link));
+  const keyOf = async (id: string) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.uidai_jwk ?? null;
+  const qr = await C.verifyUidaiQrJwt(qrJwt, keyOf, new Date());
+  const u = new URL(qr.request_uri, location.origin);
   if (u.origin !== location.origin) throw new Error('This demo wallet only fetches requests from its own server.');
-  const jwt = await (await fetch(u.pathname)).text();
-  const reg = await registry();
-  const { request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.jwk ?? null, new Date());
+  const { request: jwt } = await api<{ request: string }>(u.pathname, undefined, { authorization: `Bearer ${qrJwt}` });
+  const { request: ro, claims } = await C.verifyUidaiRequestObject(jwt, (await keyOf(qr.client_id))!, qr, new Date());
+  return { jwt, request: C.requestObjectFromUidai(ro, claims), trust: 'registered' as const, uidai: { link, qrJwt } };
+}
+
+export async function loadRequest(w: Wallet, requestUri: string): Promise<LoadedRequest> {
+  // A desk's UIDAI-format key is published when the desk first needs it, so an Aadhaar App link is checked against a
+  // fresh registry, never a copy this tab read earlier. (Answering it needs the network anyway.)
+  const reg = await registry(C.isUidaiLink(requestUri));
+  let jwt: string, request: C.RequestObject, trust: C.RequestTrust, uidai: LoadedRequest['uidai'];
+  if (C.isUidaiLink(requestUri)) ({ jwt, request, trust, uidai } = await openUidaiLink(requestUri, reg));
+  else {
+    const u = new URL(requestUri, location.origin);
+    if (u.origin !== location.origin) throw new Error('This demo wallet only fetches requests from its own server.');
+    jwt = await (await fetch(u.pathname)).text();
+    ({ request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.jwk ?? null, new Date()));
+  }
   const registration = trust === 'registered' ? reg.ovses.find((o) => o.id === request.client_id) ?? null : null;
   if (trust === 'registered' && request.purpose.service && await getActivity(w.profile, ridOf(request)).catch(() => undefined)) {
     await recordActivity({ profile: w.profile, ref: ridOf(request), serviceId: request.purpose.service.id,
@@ -87,7 +107,8 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
 
   // Seva previews the selected resident's own cards. Do not silently switch to a different
   // principal's held mandate at handoff. Delegation remains available in the existing wallet flow.
-  const cover = !request.purpose.service && registration && w.held.find((h) => {
+  // The Aadhaar App flow has no delegation: a UIDAI-format request is always answered by the holder.
+  const cover = !uidai && !request.purpose.service && registration && w.held.find((h) => {
     const m = C.decodeMandate(h.bundle.chain[h.bundle.chain.length - 1]!);
     return m.scope.purposes.includes(request.purpose.code) && m.scope.verifier_categories.some((c) => registration.categories.includes(c)) && m.exp * 1000 > Date.now();
   });
@@ -120,7 +141,7 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
     held.push({ id: chosen.id, vct, sdJwt: chosen.sdJwt, key: chosen.key ?? w.key, pairwise: chosen.pairwise });
   }
   const assessment = await C.assessRequest({ request, trust, registration, held, registry: reg, now: new Date() });
-  return { jwt, request, trust, registration, assessment, rid: ridOf(request), held };
+  return { jwt, request, trust, registration, assessment, rid: ridOf(request), held, ...(uidai ? { uidai } : {}) };
 }
 
 /** A bounded compact receipt can be retained as untrusted evidence, never rendered from this peek. */
@@ -141,7 +162,9 @@ export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: s
     chain: r.onBehalf?.bundle.chain, ...extras,
     selections: r.assessment.plan.map((p, i) => ({ queryId: p.queryId, sdJwt: picked[i]!.sdJwt, claims: p.claims })),
   });
-  const res = await directPost(r.request.response_uri, vp, r.request.state);
+  const res = r.uidai
+    ? await uidaiPost(r.request.response_uri, r.uidai.qrJwt, r.request.state, vp[C.UIDAI_DESCRIPTOR_ID]![0]!)
+    : await directPost(r.request.response_uri, vp, r.request.state);
   const presentationDigest = await C.sha256b64u(C.canonicalJson(vp));
   const expected: C.ReceiptExpectation = { verifierId: r.request.client_id, service: r.request.purpose.service, presentationDigest };
   let receiptCheck: ReceiptCheck | undefined;

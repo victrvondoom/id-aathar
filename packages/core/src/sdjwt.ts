@@ -10,11 +10,19 @@ import { b64u, epochSeconds, randomId, sha256b64u } from './encoding';
 import { ProtocolError } from './errors';
 import { peekJwt, signJwt, verifyJwt } from './jwt';
 
-/** UIDAI's Aadhaar SD-JWT spec uses `vc+sd-jwt`; newer IETF drafts use `dc+sd-jwt`. Accept both. */
+/**
+ * UIDAI's Aadhaar SD-JWT spec uses `vc+sd-jwt`; newer IETF drafts use `dc+sd-jwt`; UIDAI's published sample
+ * token (docs.uidai.gov.in, portal-initiated journey) is `sd-JWT`. Compared case-insensitively, as JOSE does.
+ */
 export const SD_JWT_TYP = 'vc+sd-jwt';
-export const SD_JWT_TYPS = new Set(['vc+sd-jwt', 'dc+sd-jwt']);
+export const SD_JWT_TYPS = new Set(['vc+sd-jwt', 'dc+sd-jwt', 'sd-jwt']);
+
+/** RFC 9901 names the hash `sha-256` and makes it the default; UIDAI writes `SHA-256` (spec) and `SHA256` (sample). */
+export function isSha256SdAlg(v: unknown): boolean {
+  return v === undefined || (typeof v === 'string' && /^sha-?256$/i.test(v));
+}
 export const KB_JWT_TYP = 'kb+jwt';
-const RESERVED = new Set(['_sd', '_sd_alg', '...', 'iss', 'iat', 'exp', 'nbf', 'cnf', 'vct', 'status', 'sub', 'id']);
+const RESERVED = new Set(['_sd', '_sd_alg', '...', 'iss', 'iat', 'exp', 'nbf', 'cnf', 'vct', 'status', 'sub', 'id', 'issuer']);
 
 export interface Disclosure {
   encoded: string;
@@ -85,9 +93,12 @@ export function splitSdJwt(token: string): { jwt: string; disclosures: string[];
   const parts = token.split('~');
   const jwt = parts[0] ?? '';
   const last = parts[parts.length - 1] ?? '';
-  const disclosures = parts.slice(1, -1);
+  // RFC 9901 ends an SD-JWT without key binding with '~'. UIDAI's sample omits it; a final segment without
+  // dots cannot be a KB-JWT (a compact JWS), so it is read as the last disclosure.
+  const trailingDisclosure = last !== '' && !last.includes('.');
+  const disclosures = parts.slice(1, trailingDisclosure ? undefined : -1);
   if (!jwt || disclosures.some((d) => d === '')) throw new ProtocolError('sdjwt.malformed', 'Empty SD-JWT segment');
-  return { jwt, disclosures, kbJwt: last === '' ? null : last };
+  return { jwt, disclosures, kbJwt: last === '' || trailingDisclosure ? null : last };
 }
 
 /** The exact string the KB-JWT's sd_hash covers: issuer JWT + disclosures, with trailing '~'. */
@@ -153,13 +164,15 @@ export interface VerifySdJwtOptions {
 export async function verifySdJwt(token: string, opts: VerifySdJwtOptions): Promise<VerifiedSdJwt> {
   const { jwt, disclosures, kbJwt } = splitSdJwt(token);
   const peek = peekJwt(jwt, 'sdjwt');
-  const iss = peek.payload.iss;
-  if (typeof iss !== 'string') throw new ProtocolError('sdjwt.iss_missing', 'Issuer missing');
+  const iss = issuerOf(peek.payload);
   const typ = String(peek.header.typ ?? '');
-  if (!SD_JWT_TYPS.has(typ)) throw new ProtocolError('sdjwt.typ_invalid', `Unexpected typ ${typ}`);
+  if (!SD_JWT_TYPS.has(typ.toLowerCase())) throw new ProtocolError('sdjwt.typ_invalid', `Unexpected typ ${typ}`);
+  // The key comes only from the trust registry, never from the token, and fixes the algorithm (ES256 or RS256).
   const jwk = await opts.resolveIssuerJwk(iss, peek.header.kid);
-  const { payload, header } = await verifyJwt(jwt, jwk, { typ, now: opts.now, errorPrefix: 'sdjwt.issuer' });
-  if (payload._sd_alg !== 'sha-256') throw new ProtocolError('sdjwt.alg_unsupported', 'Only sha-256 digests supported');
+  const verified = await verifyJwt(jwt, jwk, { typ, now: opts.now, errorPrefix: 'sdjwt.issuer', rsa: true });
+  const header = verified.header;
+  const payload: Record<string, unknown> & { iss: string } = { ...verified.payload, iss };
+  if (!isSha256SdAlg(payload._sd_alg)) throw new ProtocolError('sdjwt.alg_unsupported', 'Only SHA-256 digests supported');
   const sd = payload._sd;
   if (!Array.isArray(sd) || sd.some((x) => typeof x !== 'string')) throw new ProtocolError('sdjwt.sd_malformed');
   const sdSet = new Set(sd as string[]);
@@ -182,6 +195,20 @@ export async function verifySdJwt(token: string, opts: VerifySdJwtOptions): Prom
     disclosures,
     kbJwt,
   };
+}
+
+/** `iss` (SD-JWT VC), or W3C VC v1 `issuer` as in UIDAI's sample token. Both present must agree. */
+function issuerOf(payload: Record<string, unknown>): string {
+  const { iss, issuer } = payload;
+  if (iss !== undefined && typeof iss !== 'string') throw new ProtocolError('sdjwt.iss_missing', 'Issuer is not a string');
+  if (issuer !== undefined && typeof issuer !== 'string') {
+    if (iss === undefined) throw new ProtocolError('sdjwt.iss_missing', 'Issuer is not a string');
+  } else if (iss !== undefined && issuer !== undefined && iss !== issuer) {
+    throw new ProtocolError('sdjwt.iss_conflict', 'iss and issuer name different issuers');
+  }
+  const out = (iss ?? issuer) as string | undefined;
+  if (!out) throw new ProtocolError('sdjwt.iss_missing', 'Issuer missing');
+  return out;
 }
 
 export interface KbVerifyOptions {
