@@ -30,7 +30,32 @@ The server publishes five versioned policies at `GET /api/services`. Creating a 
 
 Sahayak's existing hospital and bank tasks use the same policies and report their minimum-evidence plan before presenting under their existing mandates. The navigator itself uses the chosen resident's own cards and does not automatically switch to another person's mandate.
 
-These are simulated services. A verification receipt does not prove an external appointment, payment or benefit was delivered. No paid model or new external service is needed. See the [implementation guide](docs/seva-service-navigator.md), [verified hackathon research and roadmap](docs/hackathon-research-2026-12-10.md), and [15-project source table](docs/hackathon-projects-2026-12-10.csv).
+### Evidence and outcome: verified is not done
+
+After consent, Seva shows an **evidence and service status** panel with six separately sourced dimensions:
+
+- service planned
+- consent (who approved: the resident, or which helper or agent, under which permission letter)
+- identity and card verification
+- service-policy conditions
+- sent to the service
+- service outcome
+
+A device plan is visibly a dashed "preview · not verified". The outcome becomes **confirmed** only when the server holds a response from the service adapter. In this build that adapter is a clearly labelled **simulated** desk; you can set it to confirm, stay pending or fail. Failures come with recovery guidance.
+
+The panel links to the service ID, the policy version and digest, the request reference and the consent receipt (by `jti` and a SHA-256 the wallet checks locally). It exposes no claim values or tokens. Signed receipts are unchanged.
+
+The eye-appointment flow is now guided end to end:
+
+1. A missing Aadhaar card is explained first.
+2. A missing Ayushman card is fetched only after an explicit choice.
+3. The offered card is added only when the resident taps **Add Ayushman card**.
+4. The resident returns to the original service, and the plan is rebuilt from the current wallet.
+5. The resident approves the exact presentation.
+
+Reloads, declines, cancellation, profile switches and changed policies are all handled. A read-only English/Hindi **voice guide** reads status, needs and next steps using the browser's speech engines. It refuses to approve anything by voice. Details: [docs/seva-evidence-outcome.md](docs/seva-evidence-outcome.md).
+
+These are simulated services. A verification receipt does not prove an external appointment, payment or benefit was delivered; only a real service adapter could, and none is connected (see the doc for what a real integration needs). No paid model or new external service is needed. See the [implementation guide](docs/seva-service-navigator.md), [verified hackathon research and roadmap](docs/hackathon-research-2026-12-10.md), and [15-project source table](docs/hackathon-projects-2026-12-10.csv).
 
 ## Blockchain ideas, adapted to Aadhaar
 
@@ -89,7 +114,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 2. **Raksha.** `/raksha`: create each desk's request and open it in the named wallet (co-signed withdrawal, proof of life, nominee ration, collusion test), then the medical board and death registration.
 3. **Stolen phone.** In Kamla's wallet, make Ravi and Meena her guardians. In a second browser profile, open Kamla's wallet and choose *Lost your old phone? Recover with family*; Ravi and Meena approve from their inboxes. `/shop` syncs, goes offline, refuses the old phone and serves the new one. Finish on `/attacks` → **Run all 21 attacks**.
 4. **Real Aadhaar in.** Meena's wallet → *Import from your Aadhaar Secure QR* → *Sample QR (demo signer)* → change one digit (refused), restore it → type the demo mobile shown → *Send code to my mobile* → type the code from the simulated SMS → *Verify code and create my Aadhaar VC*. Then `/raksha` → **Bank: open an account (KYC)** → *Create request* → *Open in Meena's wallet*: Kavach explains the bank needs a face-verified Aadhaar → *Upgrade with face check* → *Share these* → the desk shows *Verified*.
-5. **Seva.** Open Kamla's wallet and obtain a demo Aadhaar. Open `/services` → **Collect a bank passbook** → review the two requested fields → **Review in wallet** → inspect the service policy → **Share these**. The signed receipt is in History. Select **Book an eye appointment** to see the missing-card prerequisite. For the assurance path, import Meena's sample Secure QR, choose the bank service, then **Review required upgrade**.
+5. **Seva.** Open Kamla's wallet and obtain a demo Aadhaar. Open `/services` → **Collect a bank passbook** → review the two requested fields → **Review in wallet** → inspect the service policy → **Share these**. The signed receipt is in History. Select **Book an eye appointment** for the guided composite journey: get the Aadhaar card, choose **Get a demo Ayushman card → Yes, get this card first**, approve the enrolment, tap **Add Ayushman card**, then **Return to the service you started**. Review and share, then **See evidence and service status** to watch the simulated desk acknowledge and confirm. Use "Demo setting: simulated service outcome" to see pending or failed outcomes. For the assurance path, import Meena's sample Secure QR, choose the bank service, then **Review required upgrade**.
 
 ### Pages
 
@@ -164,9 +189,9 @@ The same suite black-box against a running server (start it with `PRATINIDHI_RAT
 API_BASE_URL=http://127.0.0.1:8798 npm run test:api:live
 ```
 
-411 unit, integration and API tests (116 core, 295 server) and 10 Playwright journeys, all run in CI. CI also runs `npm audit`, the deep fuzz, the black-box run and a benchmark smoke run that fails if any attack gets through.
+438 unit, integration and API tests (132 core, 306 server) and 15 Playwright journeys, all run in CI (counts from the 11 December 2026 local run on the Seva evidence-and-outcome branch). CI also runs `npm audit`, the deep fuzz, the black-box run and a benchmark smoke run that fails if any attack gets through.
 
-- **API (227 tests across 46 endpoints):**
+- **API (230 tests across 47 endpoints):**
   - **Route inventory:** the build fails if any route lacks a contract entry.
   - **Per endpoint:** documented status and error code for a bare request; JSON error shape; security headers; 405 + `Allow` for the wrong method; 400 `request.malformed_json` for broken JSON; 415 for `text/plain`, form and multipart bodies; 4xx for non-object JSON.
   - **Edges:** validation errors name the bad fields; length caps; 413 that does not poison keep-alive; no stack traces or paths in any error.
@@ -178,7 +203,7 @@ API_BASE_URL=http://127.0.0.1:8798 npm run test:api:live
 
 - **Core:** SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs, Raksha, status list, guardian sets, offline QR packing, Secure QR (decode, signature, tampering, mobile hash, `.cer` parsing), the 21-attack suite, the incremental Merkle log against a reference RFC 6962 implementation (every root, audit path and consistency proof up to 70 leaves), decompression bombs, strict token shapes, and Kavach against obfuscated scam text and lookalike verifiers with zero false alarms on the demo's real purposes.
 - **Server:** issuance → enrolment → delegation → agent → revoke; Raksha; guardian recovery and a thief's guardian swap; offline shop; security headers, body cap, demo gate, rate limits; Secure QR bridge (forged QR, photocopy lockout, one-time code mismatch / expiry / throttling, SMS hook, evidence, production mode); Host injection and DNS rebinding, cross-site POSTs, spoofed `X-Forwarded-For`, bounded tables and expiry, DID-auth replay, log proofs over HTTP; assurance (bank refuses a Secure-QR VC, accepts a face-verified one); state and lockouts surviving a restart.
-- **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade; Seva local-only planning, minimum bank request, false-age review and assurance upgrade. Screenshots are in `docs/screenshots/`.
+- **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade; Seva local-only planning, minimum bank request, false-age review and assurance upgrade; Seva composite journey (missing cards → chosen detour → return → approval → evidence → simulated confirmation, with reload and 360 px mobile), cancel/decline/profile switch, changed policy, simulated failure, and the voice guide's refusal to approve. Screenshots are in `docs/screenshots/`.
 
 ## Benchmarks
 

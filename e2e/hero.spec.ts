@@ -23,6 +23,9 @@ test('hero journey: Kamla → Ravi → Sahayak AI books → hospital verifies �
   await expect(sheet.getByText('Date of birth', { exact: true })).toHaveCount(0);
   await page.screenshot({ path: shot('02-kavach-safe') });
   await sheet.getByRole('button', { name: 'Share these' }).click();
+  // The offered card is added only when Kamla chooses to add it.
+  await expect(sheet.getByTestId('offer-choice')).toBeVisible();
+  await sheet.getByRole('button', { name: 'Add Ayushman card' }).click();
   await expect(sheet.getByText(/Ayushman card has been issued/)).toBeVisible();
   await sheet.getByRole('button', { name: 'Close' }).click();
   await expect(page.getByText('Ayushman Vay Vandana', { exact: false }).first()).toBeVisible();
@@ -46,7 +49,7 @@ test('hero journey: Kamla → Ravi → Sahayak AI books → hospital verifies �
   await page.goto('/agent');
   await expect(page.getByTestId('agent-mandate')).toHaveCount(1);
   await page.getByRole('button', { name: 'Run task' }).click();
-  await expect(page.getByTestId('task-result')).toContainText('appointment booked');
+  await expect(page.getByTestId('task-result')).toContainText('Not complete until the service confirms');
   await page.screenshot({ path: shot('05-agent-trace'), fullPage: true });
 
   // Hospital sees the chain of trust

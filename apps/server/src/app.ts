@@ -17,6 +17,11 @@ import { join } from 'node:path';
 type Session = {
   id: string; ovse: string; jwt: string; request: C.RequestObject; status: 'pending' | 'processing' | 'verified' | 'rejected';
   result?: C.VerificationResult; receipt?: string; offer?: string; createdAt: number; meta?: Record<string, string>;
+  /** Demo only: which simulated service outcome to play after verification. Never part of the signed request or receipt. */
+  scenario?: C.SimulatedScenario;
+  /** Service-adapter confirmation reference, set only after verification succeeded and the adapter answered. */
+  action?: string;
+  actionError?: string;
 };
 type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unknown>; residentId?: string; token?: string; nonce?: string; used?: boolean; bindTp?: string; evidence?: Record<string, unknown>; assurance?: C.Assurance };
 type Recovery = { id: string; residentId: string; holder: string; newDid: string; newTp: string; approvals: string[]; status: 'pending' | 'approved'; offer?: string; createdAt: number; deactivated?: number };
@@ -103,6 +108,12 @@ export async function createApp(opts: AppOptions) {
   const otpKey = await crypto.subtle.importKey('raw', crypto.getRandomValues(new Uint8Array(32)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const otpMac = async (challenge: string, code: string) => new Uint8Array(await crypto.subtle.sign('HMAC', otpKey, C.utf8(`${challenge}|${code}`)));
   const sessions = new BoundedMap<string, Session>({ ...LIMITS.sessions, now: nowMs });
+  // Service-adapter boundary. Only a simulated desk exists in this build: there is no real hospital,
+  // NHA, bank or pension endpoint, and none is invented. Two index entries per action (key and reference).
+  const serviceActions = new BoundedMap<string, C.StoredSimulation>({ max: LIMITS.sessions.max * 2, ttlMs: LIMITS.sessions.ttlMs, now: nowMs });
+  const serviceAdapter: C.ServiceAdapter = C.createSimulatedServiceAdapter({
+    now: nowMs, store: serviceActions, scenarioFor: (input) => sessions.get(input.requestRef)?.scenario ?? 'confirm',
+  });
   const offers = new BoundedMap<string, Offer>({ ...LIMITS.offers, now: nowMs });
   const tokens = new BoundedMap<string, Offer>({ ...LIMITS.tokens, now: nowMs });
   const mandates = new Map<string, MandateRec>();
@@ -283,7 +294,7 @@ export async function createApp(opts: AppOptions) {
   }
 
   /** Shared policy execution for the resident navigator and the existing delegated agent. */
-  async function createServiceSession(policy: C.ServicePolicy, base: string, meta: Record<string, string> = {}) {
+  async function createServiceSession(policy: C.ServicePolicy, base: string, meta: Record<string, string> = {}, scenario: C.SimulatedScenario = 'confirm') {
     const digest = await C.servicePolicyDigest(policy);
     const reg = ovses.find((o) => o.id === policy.verifierId && o.status === 'active');
     const key = ovseKey[policy.verifierId];
@@ -302,7 +313,7 @@ export async function createApp(opts: AppOptions) {
         min_assurance: policy.minAssurance, ...(policy.presenceRequired ? { presence_required: true } : {}), service },
       now: now(),
     });
-    sessions.set(id, { id, ovse: reg.id, jwt, request, status: 'pending', createdAt: now().getTime(), meta: {
+    sessions.set(id, { id, ovse: reg.id, jwt, request, status: 'pending', createdAt: now().getTime(), scenario, meta: {
       ...meta, service_id: policy.id, policy_version: policy.version, policy_digest: digest, mode: 'demo-service-verification',
     } });
     return { id, request_uri: requestUri, policy_digest: digest,
@@ -379,7 +390,58 @@ export async function createApp(opts: AppOptions) {
         s.offer = code;
       }
     }
+    // Only now, after verification, policy checks, mandate consumption and the receipt, is the service
+    // asked to act. Its answer is recorded separately: a verified presentation is not a completed service.
+    if (s.request.purpose.service) await submitToService(s);
     return s;
+  }
+
+  async function submitToService(s: Session) {
+    const service = s.request.purpose.service!;
+    try {
+      const record = await serviceAdapter.submit({
+        idempotencyKey: s.id, requestRef: s.id, serviceId: service.id, policyVersion: service.policy_version, policyDigest: service.policy_digest,
+        verifiedAt: now(), details: Object.fromEntries(Object.entries(s.meta ?? {}).filter(([k]) => k === 'booking' || k === 'booked_by')),
+      });
+      s.action = record.reference;
+    } catch {
+      s.actionError = 'service.adapter_unavailable'; // verification stands; the action is simply not confirmed
+    }
+  }
+
+  /** Evidence and outcome for one service journey: references, check names and states only — no claim values, no tokens. */
+  async function journeyView(rid: string) {
+    const s = sessions.get(rid);
+    if (!s || !s.request.purpose.service) throw new C.ProtocolError('journey.unknown', 'This service request is not held by the server (it may have expired).');
+    const service = s.request.purpose.service;
+    let current: { version: string; digest: string } | null = null;
+    try { const p = C.getServicePolicy(service.id); current = { version: p.version, digest: await C.servicePolicyDigest(p) }; } catch { /* withdrawn policy */ }
+    const reg = ovses.find((o) => o.id === s.ovse);
+    const action = s.action ? await serviceAdapter.status(s.action) : null;
+    const receipt = s.receipt ? C.peekReceipt(s.receipt) : null;
+    const r = s.result;
+    const verification = { status: s.status === 'verified' ? 'verified' as const : r && !r.ok ? 'rejected' as const : 'pending' as const,
+      errorCode: r && !r.ok ? r.error?.code : undefined, checks: (r?.checks ?? []).map((c) => ({ id: c.id, ok: c.ok })) };
+    const facts: C.JourneyFacts = {
+      request: { ref: s.id, serviceId: service.id, policyVersion: service.policy_version, policyDigest: service.policy_digest, currentPolicyDigest: current?.digest ?? 'withdrawn' },
+      verification,
+      consent: receipt ? { receiptJti: receipt.jti, actor: { kind: receipt.actor.kind, delegates: receipt.actor.delegates } } : undefined,
+      action,
+    };
+    return {
+      request_ref: s.id,
+      service: { id: service.id, policy_version: service.policy_version, policy_digest: service.policy_digest },
+      current_policy: current,
+      verifier: reg ? { id: reg.id, name: reg.name, name_hi: reg.name_hi } : { id: s.ovse },
+      verification,
+      consent: receipt ? {
+        receipt_jti: receipt.jti, receipt_sha256: await C.sha256b64u(s.receipt!),
+        actor: { kind: receipt.actor.kind, delegates: receipt.actor.delegates ?? [] },
+        disclosed: receipt.data.map((d) => ({ vct: d.vct, claims: d.claims })), retention_days: receipt.retention.days,
+      } : null,
+      action, action_error: s.actionError ?? null,
+      journey: C.deriveJourney(facts),
+    };
   }
 
   const seenAuth = new BoundedMap<string, true>({ max: LIMITS.didAuthReplay.max, ttlMs: 10 * MIN, now: nowMs });
@@ -614,15 +676,16 @@ export async function createApp(opts: AppOptions) {
     policies: await Promise.all(C.DEMO_SERVICE_POLICIES.map(async (policy) => ({ ...policy, digest: await C.servicePolicyDigest(policy) }))),
   }));
   app.post('/api/services/:id/requests', async (c) => {
-    const reviewed = await body(c, z.object({ policyVersion: z.string().min(1).max(40), policyDigest: z.string().length(43) }).strict());
+    const reviewed = await body(c, z.object({ policyVersion: z.string().min(1).max(40), policyDigest: z.string().length(43), simulate: z.enum(C.SIMULATED_SCENARIOS as [C.SimulatedScenario, ...C.SimulatedScenario[]]).optional() }).strict());
     demoOnly();
     const policy = C.getServicePolicy(c.req.param('id'));
     const digest = await C.servicePolicyDigest(policy);
     if (reviewed.policyVersion !== policy.version || reviewed.policyDigest !== digest) {
       throw new C.ProtocolError('service.policy_changed', 'This service policy changed. Reload and review it before continuing.');
     }
-    return c.json(await createServiceSession(policy, base(c)));
+    return c.json(await createServiceSession(policy, base(c), {}, reviewed.simulate));
   });
+  app.get('/api/services/journeys/:rid', async (c) => c.json(await journeyView(c.req.param('rid'))));
 
   // OVSE verifier backends
   app.post('/api/ovse/:id/requests', async (c) => {
@@ -637,7 +700,7 @@ export async function createApp(opts: AppOptions) {
   app.post('/api/ovse/requests/:rid/response', async (c) => {
     const { vp_token } = await body(c, z.object({ vp_token: z.record(z.string().max(64), z.array(z.string().max(200_000)).max(1)).refine((v) => Object.keys(v).length <= 8, 'Too many credentials'), state: z.string().max(200).optional() }));
     const s = await handleResponse(c.req.param('rid'), vp_token);
-    return c.json({ status: s.status, result: s.result, receipt: s.receipt, offer: s.offer });
+    return c.json({ status: s.status, result: s.result, receipt: s.receipt, offer: s.offer, ...(s.request.purpose.service ? { journey_ref: s.id } : {}) });
   });
   app.get('/api/ovse/requests/:rid', (c) => {
     const s = sessions.get(c.req.param('rid'));
@@ -1027,8 +1090,14 @@ export async function createApp(opts: AppOptions) {
     });
     trace.push({ step: 'Present on behalf of principal', detail: `Shared only: ${a.plan.map((p) => p.claims.map((cl) => C.claimLabel(p.vct, cl)).join(', ')).join(' + ')}`, ok: true });
     const done = await handleResponse(sess.id, vp);
-    trace.push({ step: 'OVSE verdict', detail: done.status === 'verified' ? `Verified. Booked: ${slot}. Consent receipt issued; ${bundle.principalName} notified.` : `Rejected: ${done.result?.error?.message}`, ok: done.status === 'verified' });
-    return { instruction, ok: done.status === 'verified', trace, session: sess.id, ts: now().toISOString() };
+    trace.push({ step: 'OVSE verdict', detail: done.status === 'verified' ? `Verified. Consent receipt issued; ${bundle.principalName} notified. Requested slot: ${slot}.` : `Rejected: ${done.result?.error?.message}`, ok: done.status === 'verified' });
+    if (done.status !== 'verified') return { instruction, ok: false, trace, session: sess.id, ts: now().toISOString() };
+    // The agent reports what the service adapter said, nothing more: verification is not a booking.
+    const action = s.action ? await serviceAdapter.status(s.action) : null;
+    trace.push({ step: 'Hand to service', detail: action
+      ? `${action.simulated ? 'Simulated service desk' : 'Service'} reference ${action.reference}: ${action.status}. Not complete until the service confirms.`
+      : 'No service response yet. Not complete.', ok: !!action && action.status !== 'failed' });
+    return { instruction, ok: true, trace, session: sess.id, journey: sess.id, ts: now().toISOString() };
   }
 
   // ---------------------------------------------------------------- Persistence

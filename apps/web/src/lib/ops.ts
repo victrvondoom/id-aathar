@@ -138,9 +138,15 @@ export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: s
   const res = await api(r.request.response_uri, { vp_token: vp });
   if (res.receipt) w.receipts = [res.receipt, ...w.receipts];
   await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status, ...(r.onBehalf ? { on_behalf_of: r.onBehalf.bundle.principalName } : {}), ...(picked[0]?.pairwise ? { copy: 'pairwise' } : {}) });
-  if (res.offer) await receiveCredential(w, res.offer, C.SIM_ISSUERS.NHA);
+  // A credential offer that follows a verification is never accepted silently: the resident chooses (acceptOffer).
   await saveWallet(w);
-  return res as { status: string; result: C.VerificationResult; offer?: string };
+  return res as { status: string; result: C.VerificationResult; offer?: string; journey_ref?: string };
+}
+
+/** The resident explicitly adds a card offered by a verifier (e.g. the NHA desk's Ayushman card). */
+export async function acceptOffer(w: Wallet, code: string, issuer: string = C.SIM_ISSUERS.NHA) {
+  await receiveCredential(w, code, issuer);
+  await saveWallet(w);
 }
 
 // ---------------------------------------------------------------- Raksha asks

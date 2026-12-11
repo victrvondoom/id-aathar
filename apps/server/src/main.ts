@@ -25,6 +25,14 @@ const server = serve({ fetch: app.fetch, port, hostname }, () => console.log(`Pr
 server.headersTimeout = 10_000;
 server.requestTimeout = 30_000;
 server.keepAliveTimeout = 5_000;
+// Requests Node rejects before the app sees them (oversized request line or headers, malformed HTTP) still get
+// the API's JSON error shape instead of an empty body. The connection is closed: its framing cannot be trusted.
+server.on('clientError', (err: NodeJS.ErrnoException, socket) => {
+  if (!socket.writable) return socket.destroy();
+  const tooLarge = err.code === 'HPE_HEADER_OVERFLOW';
+  const body = JSON.stringify(tooLarge ? { error: 'request.headers_too_large', message: 'Request line or headers too large' } : { error: 'request.malformed', message: 'Malformed HTTP request' });
+  socket.end(`HTTP/1.1 ${tooLarge ? '431 Request Header Fields Too Large' : '400 Bad Request'}\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\ncache-control: no-store\r\nx-content-type-options: nosniff\r\nconnection: close\r\n\r\n${body}`);
+});
 
 // Graceful shutdown: stop accepting connections, let in-flight requests finish, write the state file, exit.
 let stopping = false;

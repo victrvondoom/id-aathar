@@ -7,8 +7,11 @@ test('service planning stays on-device and guides a missing-card journey in Engl
   const status = page.getByTestId('service-plan-status');
   await expect(status).toHaveAttribute('data-status', 'needs-credential');
   await expect(page.getByRole('button', { name: 'Review in wallet' })).toHaveCount(0);
-  await expect(page.getByTestId('service-next-steps')).toContainText('Get a demo Ayushman card');
-  await page.getByTestId('service-next-steps').getByRole('button').click();
+  // No Aadhaar card yet: that is explained first, with a way into the wallet and back.
+  await expect(page.getByTestId('service-missing-aadhaar')).toContainText('Aadhaar card is not in this wallet yet');
+  await expect(page.getByTestId('preview-badge')).toContainText('not verified');
+  await expect(page.getByTestId('preview-dimensions').locator('[data-dimension="planned"]')).toHaveAttribute('data-state', 'preview');
+  await page.getByTestId('service-ayushman-enrolment').click();
   await expect(page.getByTestId('service-ayushman-enrolment')).toHaveAttribute('aria-pressed', 'true');
   await expect(status).toHaveAttribute('data-status', 'needs-credential');
   await page.getByLabel('Whose wallet?').selectOption('meena');

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as C from '@pratinidhi/core';
 import { Hash, Shell } from '../ui/Shell';
 import { speak, useLang } from '../lib/i18n';
 import { contact, loadWallet, resetWallet, type Wallet as W } from '../lib/store';
 import * as ops from '../lib/ops';
+import { clearDetour, loadDetour, safeReturn } from '../lib/seva';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
 import { Scan } from './Shop';
@@ -28,6 +29,13 @@ export function WalletPage() {
   const [pending, setPending] = useState<ops.LoadedRequest | null>(null);
   const [offline, setOffline] = useState<ops.OfflineLoaded | null>(null);
   const [params, setParams] = useSearchParams();
+  // A Seva plan sent the resident here to get a card; remember where to go back (same-app path only).
+  const [returnTo, setReturnTo] = useState(() => {
+    const key = `pratinidhi.return.${profile}`;
+    const v = safeReturn(params.get('return'));
+    if (v) sessionStorage.setItem(key, v);
+    return v ?? safeReturn(sessionStorage.getItem(key));
+  });
   const refresh = useCallback(async () => setW({ ...(await loadWallet(profile, p.name)) }), [profile, p.name]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -66,6 +74,13 @@ export function WalletPage() {
       {busy && <p role="status" className="card mb-4 border-violet bg-violet-soft">{busy}</p>}
       {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor">{error}</p>}
       {notice && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{notice}</p>}
+      {returnTo && <div className="card mb-4 border-violet bg-violet-soft" data-testid="wallet-return">
+        <p className="font-semibold">{aadhaar ? t('Your Aadhaar card is in this wallet. You can go back to your service plan.', 'आपका आधार कार्ड इस वॉलेट में है। आप अपनी सेवा योजना पर लौट सकते हैं।') : t('You came here from a service plan to get your Aadhaar card.', 'आप आधार कार्ड लेने के लिए सेवा योजना से यहाँ आए हैं।')}</p>
+        <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+          <Link className={aadhaar ? 'btn-primary' : 'btn-ghost'} to={returnTo} onClick={() => sessionStorage.removeItem(`pratinidhi.return.${profile}`)}>{t('Back to the service plan', 'सेवा योजना पर लौटें')}</Link>
+          <button className="btn-ghost" onClick={() => { sessionStorage.removeItem(`pratinidhi.return.${profile}`); setReturnTo(null); }}>{t('Stay in the wallet', 'वॉलेट में रहें')}</button>
+        </div>
+      </div>}
       {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} onUpgrade={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), async () => {
         await ops.getAadhaar(w, p.resident);
         setPending(await ops.loadRequest(w, `${new URL(pending.request.response_uri).origin}/api/ovse/requests/${pending.rid}/object`));
@@ -185,7 +200,13 @@ const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor
 
 function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void>; onUpgrade?: () => void }) {
   const { t, lang } = useLang();
-  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult } | null>(null);
+  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult; journey_ref?: string } | null>(null);
+  const [cardAdded, setCardAdded] = useState(false);
+  const nav = useNavigate();
+  const service = r.request.purpose.service;
+  // A detour the resident chose on the Seva page, for this same person, that this request completes.
+  const detour = loadDetour();
+  const detourOrigin = service && detour && detour.profile === w.profile && detour.detourServiceId === service.id ? detour.originServiceId : null;
   const a = r.assessment;
   const [tone, icon] = TONE[a.verdict];
   const name = (lang === 'hi' ? r.registration?.name_hi : r.registration?.name) ?? r.request.client_metadata?.client_name ?? r.request.client_id;
@@ -225,6 +246,7 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
           <p>{t('This signed request names the service policy. Your wallet approval applies to this request only.', 'इस हस्ताक्षरित अनुरोध में सेवा नीति दर्ज है। आपके वॉलेट की स्वीकृति केवल इसी अनुरोध के लिए है।')}</p>
           <p className="mt-1 break-all">{r.request.purpose.service.id} · {r.request.purpose.service.policy_version}</p>
           <details className="mt-1"><summary className="cursor-pointer">{t('Policy fingerprint', 'नीति फ़िंगरप्रिंट')}</summary><code className="break-all text-xs">{r.request.purpose.service.policy_digest}</code></details>
+          <p className="mt-2 rounded-lg bg-white p-2" data-testid="consent-principal">{t(`Approving for: ${w.name}, yourself, in your own wallet. No helper or agent is involved in this request.`, `किसके लिए स्वीकृति: ${w.name}, स्वयं, अपने वॉलेट में। इस अनुरोध में कोई सहायक या एजेंट शामिल नहीं है।`)}</p>
         </div>}
         {ob && <p className="mt-3 rounded-xl bg-violet-soft p-3" data-testid="on-behalf">{t(`You are acting for ${ob.bundle.principalName} under "${ob.mandate.label}".`, `आप ${ob.bundle.principalName} की ओर से "${ob.mandate.label}" के तहत काम कर रहे हैं।`)}</p>}
         {pairwise && <p className="mt-3 rounded-xl bg-teal-soft p-3 text-sm text-teal">{t('Private copy: this verifier gets its own copy of your card, with a different key and ID. It cannot be matched with what other offices saw.', 'निजी प्रति: इस संस्था को आपके कार्ड की अलग प्रति मिलती है — अलग कुंजी और आईडी। इसे दूसरे कार्यालयों से मिलाया नहीं जा सकता।')}</p>}
@@ -258,9 +280,19 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
         {done && (
           <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
             {done.status === 'verified' ? t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।') : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
-            {done.offer ? t(' Your Ayushman card has been issued.', ' आपका आयुष्मान कार्ड जारी हो गया।') : ''}
           </p>
         )}
+        {done?.status === 'verified' && service && <p className="mt-2 rounded-xl bg-haldi-soft p-3 text-sm" data-testid="share-not-completed">{t('Verified is not the same as done: the service has not confirmed anything yet. Follow the status in Seva.', 'सत्यापित होना पूरा होना नहीं है: सेवा ने अभी कुछ पुष्टि नहीं की। सेवा में स्थिति देखें।')}</p>}
+        {done?.offer && !cardAdded && <div className="mt-3 rounded-xl border-2 border-teal p-3" data-testid="offer-choice">
+          <p className="font-semibold">{t('The NHA desk (simulated) offers you an Ayushman card. Add it to this wallet?', 'एनएचए डेस्क (सिम्युलेटेड) आपको आयुष्मान कार्ड दे रहा है। इसे इस वॉलेट में जोड़ें?')}</p>
+          <p className="mt-1 text-sm">{t('It is added only if you choose. You can skip it; the offer expires after 15 minutes.', 'यह केवल आपके चुनने पर जुड़ेगा। आप छोड़ सकते हैं; प्रस्ताव 15 मिनट में समाप्त होता है।')}</p>
+          <button className="btn-primary mt-2 w-full" onClick={() => run(t('Adding card…', 'कार्ड जोड़ रहे हैं…'), async () => { await ops.acceptOffer(w, done.offer!); setCardAdded(true); })}>{t('Add Ayushman card', 'आयुष्मान कार्ड जोड़ें')}</button>
+        </div>}
+        {cardAdded && <p className="mt-3 rounded-xl bg-teal-soft p-3 font-semibold text-teal" role="status">{t('Your Ayushman card has been issued and added.', 'आपका आयुष्मान कार्ड जारी होकर जुड़ गया।')}</p>}
+        {done?.status === 'verified' && service && <div className="mt-3 flex flex-col gap-2">
+          {detourOrigin && <button className={cardAdded ? 'btn-primary' : 'btn-ghost'} data-testid="return-to-origin" onClick={() => { nav(`/services?profile=${w.profile}&service=${encodeURIComponent(detourOrigin)}`); onClose(); }}>{t('Return to the service you started', 'जिस सेवा से शुरू किया था उस पर लौटें')} →</button>}
+          <button className="btn-ghost" data-testid="see-journey" onClick={() => { if (detourOrigin && !cardAdded) clearDetour(); nav(`/services?profile=${w.profile}&service=${encodeURIComponent(service.id)}&journey=${encodeURIComponent(done.journey_ref ?? r.rid)}`); onClose(); }}>{t('See evidence and service status', 'प्रमाण और सेवा स्थिति देखें')} →</button>
+        </div>}
         <div className="mt-5 flex gap-2">
           <button className="btn-ghost" onClick={() => speak([headline, ...reasons].join(' '), lang)} aria-label={t('Read aloud', 'सुनें')}>🔊 {t('Listen', 'सुनें')}</button>
           {a.canShare && !done && <button className="btn-primary flex-1" disabled={!cosignReady || !presenceReady}
@@ -498,6 +530,7 @@ function History({ w }: { w: W }) {
           <ul className="mt-2 space-y-2">{w.receipts.map((r) => { const p = C.peekReceipt(r); return (
             <li key={p.jti} className="rounded-xl border border-line p-3">
               <b>{p.verifier_name}</b> · {lang === 'hi' ? p.purpose.text_hi : p.purpose.text_en}
+              {p.purpose.service && <span className="mt-1 block break-all text-xs" data-testid="receipt-service">{t('Service policy', 'सेवा नीति')}: {p.purpose.service.id} · {p.purpose.service.policy_version} · {t('evidence of consent and verification, not of service completion', 'सहमति और सत्यापन का प्रमाण, सेवा पूरी होने का नहीं')}</span>}
               <span className="block text-sm">{t('Received', 'प्राप्त')}: {p.data.map((d) => d.claims.map((c) => C.claimLabel(d.vct, c, lang)).join(', ')).join(' + ')} · {t('kept for', 'रखा जाएगा')} {p.retention.days} {t('days', 'दिन')} · {t('grievance', 'शिकायत')}: {p.grievance}</span>
             </li>); })}</ul>
         </section>

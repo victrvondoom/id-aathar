@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import * as C from '@pratinidhi/core';
 import { Hash, Shell } from '../ui/Shell';
 import { useLang } from '../lib/i18n';
@@ -6,7 +7,7 @@ import { api } from '../lib/api';
 import { loadWallet } from '../lib/store';
 
 type Trace = { step: string; detail: string; ok: boolean };
-type Task = { instruction: string; ok: boolean; trace: Trace[]; ts?: string };
+type Task = { instruction: string; ok: boolean; trace: Trace[]; ts?: string; journey?: string };
 
 export function AgentPage() {
   const { t, lang } = useLang();
@@ -69,7 +70,9 @@ export function AgentPage() {
                 </li>
               ))}
               <li className={`rounded-xl p-3 font-semibold ${task.ok ? 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} data-testid="task-result">
-                {task.ok ? t('Done — appointment booked within the permission letter.', 'हो गया — अनुमति पत्र के भीतर अपॉइंटमेंट बुक।') : t('Stopped — the agent could not act outside its permission.', 'रुका — एजेंट अपनी अनुमति से बाहर काम नहीं कर सकता।')}
+                {task.ok ? t('Verified within the permission letter and sent to the simulated hospital desk. Not complete until the service confirms.', 'अनुमति पत्र के भीतर सत्यापित और सिम्युलेटेड अस्पताल डेस्क को भेजा गया। सेवा की पुष्टि तक पूरा नहीं।') : t('Stopped — the agent could not act outside its permission.', 'रुका — एजेंट अपनी अनुमति से बाहर काम नहीं कर सकता।')}
+                {task.journey && <Link className="mt-2 block underline" data-testid="task-journey" to={`/services?profile=kamla&service=eye-appointment&journey=${encodeURIComponent(task.journey)}`}>{t('See evidence and service status', 'प्रमाण और सेवा स्थिति देखें')} →</Link>}
+                <span className="mt-1 block text-xs font-normal">{t('The agent’s explanation is not authority: only the signed permission letter and the verifier’s checks decide what it may do.', 'एजेंट की व्याख्या अधिकार नहीं है: केवल हस्ताक्षरित अनुमति पत्र और सत्यापक की जाँच तय करती है कि वह क्या कर सकता है।')}</span>
               </li>
             </ol>
           )}
