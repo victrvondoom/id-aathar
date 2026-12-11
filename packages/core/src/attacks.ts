@@ -1,15 +1,17 @@
 /**
- * Attack console: ten real attacks against the protocol, each run with real keys and real signatures in a
+ * Attack console: twenty-one real attacks against the protocol, each run with real keys and real signatures in a
  * self-contained world (simulated UIDAI, verifiers, family). Every attack also runs its honest twin first,
  * so a "blocked" result proves the check discriminates instead of rejecting everything. The same suite runs
  * in the unit tests and live in the browser at /attacks.
  */
-import { epochSeconds } from './encoding';
+import { b64u, epochSeconds, utf8 } from './encoding';
 import { ProtocolError } from './errors';
-import { signJwt } from './jwt';
+import { peekJwt, signJwt } from './jwt';
+import { assessRequest, explainFinding, type KavachAssessment } from './kavach';
 import { didFromJwk, generateSigningKey, thumbprint, type SigningKey } from './keys';
-import { issueMandate, type MandateCaveats, type MandateScope } from './mandate';
-import { buildVpToken, claimsQuery, createRequestObject, REQUEST_TYP, type RequestObject, type RequestPurpose } from './oid4vp';
+import { issueMandate, MANDATE_TYP, type MandateCaveats, type MandateDelegate, type MandatePayload, type MandateScope } from './mandate';
+import { leafHash, MerkleLog, verifyConsistency } from './merkle';
+import { buildVpToken, claimsQuery, createRequestObject, inspectRequestObject, REQUEST_TYP, type RequestObject, type RequestPurpose } from './oid4vp';
 import { createOfflineRequest, inspectOfflineRequest, issueReaderCert, verifyOffline, type TrustBundle } from './offline';
 import { createApproval, createPresence } from './raksha';
 import { createGuardianSet, createRecoveryApproval, verifyGuardianSet, verifyRecoveryApprovals } from './recovery';
@@ -18,7 +20,7 @@ import { newStatusBits, setStatus, signStatusList, statusListChecker, verifyStat
 import { verifyPresentation, type VerifyEnv } from './verify';
 import { SIM_ISSUERS, VCT } from './catalog';
 import { encodeSecureQr, generateSecureQrSigner, verifySecureQr } from './aadhaarqr';
-import type { RegistrySnapshot } from './registry-types';
+import type { OvseRegistration, RegistrySnapshot } from './registry-types';
 
 export interface AttackOutcome { id: string; blocked: boolean; controlOk: boolean; code: string; detail: string }
 export interface Attack { id: string; title: [string, string]; how: [string, string]; expect: string; run: () => Promise<AttackOutcome> }
@@ -28,7 +30,7 @@ const LIST_URI = 'https://sim.pratinidhi.local/api/issuers/status';
 
 async function makeWorld(now: Date) {
   const k = async () => { const x = await generateSigningKey(true); return { privateKey: x.privateKey, publicJwk: x.publicJwk, kid: x.kid } as SigningKey; };
-  const [uidai, hospitalKey, shopKey, kamla, ravi, meena, thief] = await Promise.all([k(), k(), k(), k(), k(), k(), k()]);
+  const [uidai, hospitalKey, shopKey, kamla, ravi, meena, thief, agent, rogueAgent] = await Promise.all([k(), k(), k(), k(), k(), k(), k(), k(), k()]);
   const bits = newStatusBits();
   const IDX = 9173;
   const aadhaar = (await issueSdJwt({
@@ -38,10 +40,15 @@ async function makeWorld(now: Date) {
   })).token;
   const hospital = { id: 'ovse:drishti-eye-hospital', categories: ['hospital', 'hospital.pmjay'], state: 'RJ' };
   const shop = { id: 'ovse:fps-jhunjhunu-112', categories: ['fps'], state: 'RJ' };
+  const HOSPITAL_ORIGIN = 'https://drishti.example';
+  const hospitalReg: OvseRegistration = {
+    id: hospital.id, name: 'Drishti Eye Hospital, Jhunjhunu (demo)', name_hi: 'दृष्टि नेत्र अस्पताल, झुंझुनू (डेमो)', categories: hospital.categories, state: 'RJ', district: 'Jhunjhunu',
+    status: 'active', purposes: { 'healthcare.appointment': { [VCT.AADHAAR]: ['ResidentName', 'AgeAbove75'] } }, retention_days: 180, grievance: 'x', jwk: hospitalKey.publicJwk, response_origins: [HOSPITAL_ORIGIN],
+  };
   const registry: RegistrySnapshot = {
     issuers: [{ id: SIM_ISSUERS.UIDAI, name: 'UIDAI (simulated)', vcts: [VCT.AADHAAR], jwks: [uidai.publicJwk], simulated: true }],
-    ovses: [{ id: shop.id, name: 'Fair Price Shop 112 (demo)', name_hi: 'उचित मूल्य दुकान 112 (डेमो)', categories: shop.categories, state: 'RJ', district: 'Jhunjhunu', status: 'active', purposes: {}, retention_days: 30, grievance: 'x', jwk: shopKey.publicJwk }],
-    agents: [],
+    ovses: [{ id: shop.id, name: 'Fair Price Shop 112 (demo)', name_hi: 'उचित मूल्य दुकान 112 (डेमो)', categories: shop.categories, state: 'RJ', district: 'Jhunjhunu', status: 'active', purposes: {}, retention_days: 30, grievance: 'x', jwk: shopKey.publicJwk }, hospitalReg],
+    agents: [{ id: 'agent:sahayak', did: didFromJwk(agent.publicJwk), name: 'Sahayak AI', provider: 'Pratinidhi Labs (demo)', capabilities: ['healthcare.appointment'], status: 'active', human_in_loop: 'Principal notified on every use' }],
   };
   const mandateDb = new Map<string, { revoked: boolean; uses: number; maxUses: number }>();
   const listJwt = async (at: Date) => signStatusList({ key: uidai.privateKey, kid: uidai.kid, uri: LIST_URI, bits, now: at, ttlSeconds: DAY / 1000 });
@@ -51,19 +58,28 @@ async function makeWorld(now: Date) {
     issuerAccreditedFor: async (iss, vct) => iss === SIM_ISSUERS.UIDAI && vct === VCT.AADHAAR,
     credentialActive: statusListChecker([await verifyStatusList(await listJwt(at), uidai.publicJwk, LIST_URI, at)]),
     mandateState: async (jti) => { const m = mandateDb.get(jti); return m ? { registered: true, ...m } : { registered: false, revoked: false, uses: 0, maxUses: 0 }; },
-    agentRegistration: async () => ({ registered: false }),
+    agentRegistration: async (did) => {
+      const a = registry.agents.find((x) => x.did === did && x.status === 'active');
+      return a ? { registered: true, name: a.name, provider: a.provider } : { registered: false };
+    },
   });
-  const request = async (purpose: Partial<RequestPurpose> = {}, claims = ['ResidentName', 'AgeAbove75']) => (await createRequestObject({
-    key: hospitalKey.privateKey, clientId: hospital.id, clientName: 'Drishti Eye Hospital (demo)', category: hospital.categories, state: 'RJ', responseUri: 'https://x/r',
+  const requestJwt = async (purpose: Partial<RequestPurpose> = {}, claims = ['ResidentName', 'AgeAbove75'], responseUri = `${HOSPITAL_ORIGIN}/api/ovse/requests/r1/response`) => createRequestObject({
+    key: hospitalKey.privateKey, clientId: hospital.id, clientName: 'Drishti Eye Hospital (demo)', category: hospital.categories, state: 'RJ', responseUri,
     dcql: { credentials: [claimsQuery('aadhaar', VCT.AADHAAR, [claims])] }, purpose: { code: 'healthcare.appointment', text_en: 'Eye check', text_hi: 'नेत्र जाँच', ...purpose }, now,
-  })).request;
+  });
+  const request = async (purpose: Partial<RequestPurpose> = {}, claims = ['ResidentName', 'AgeAbove75']) => (await requestJwt(purpose, claims)).request;
+  /** What Kamla's wallet does before sharing: check the signature against the registry, then run Kavach. */
+  const kavach = async (jwt: string): Promise<KavachAssessment> => {
+    const { request: req, trust } = await inspectRequestObject(jwt, async (id) => registry.ovses.find((o) => o.id === id)?.jwk ?? null, now);
+    return assessRequest({ request: req, trust, registration: registry.ovses.find((o) => o.id === req.client_id) ?? null, held: [{ id: '0', vct: VCT.AADHAAR, sdJwt: aadhaar }], registry, now });
+  };
   const present = (req: RequestObject, key: CryptoKey, extra: { chain?: string[]; approvals?: string[]; presence?: string; sdJwt?: string } = {}) =>
     buildVpToken({ request: req, key, now, chain: extra.chain, approvals: extra.approvals, presence: extra.presence, selections: [{ queryId: 'aadhaar', sdJwt: extra.sdJwt ?? aadhaar, claims: req.dcql_query.credentials[0]!.claims.map((c) => c.path[0]!) }] });
   const verify = async (vp: Awaited<ReturnType<typeof present>>, req: RequestObject) => verifyPresentation(vp, req, hospital, await env());
   const scope: MandateScope = { claims: { [VCT.AADHAAR]: ['ResidentName', 'AgeAbove75'] }, purposes: ['healthcare.appointment'], verifier_categories: ['hospital.pmjay'], states: ['RJ'] };
-  const mandate = async (caveats: Partial<MandateCaveats> = {}, from = kamla) => {
+  const mandate = async (caveats: Partial<MandateCaveats> = {}, from = kamla, to = ravi, delegate: MandateDelegate = { kind: 'human', name: 'Ravi Kumar' }, parent?: MandatePayload) => {
     const m = await issueMandate({
-      delegatorKey: from.privateKey, delegatorJwk: from.publicJwk, delegateJwk: ravi.publicJwk, delegate: { kind: 'human', name: 'Ravi Kumar' }, scope,
+      delegatorKey: from.privateKey, delegatorJwk: from.publicJwk, delegateJwk: to.publicJwk, delegate, scope, parent,
       caveats: { max_uses: 3, can_redelegate: false, max_depth: 1, allow_agents: false, ...caveats }, label: 'Amma', validFrom: now, validUntil: new Date(now.getTime() + 30 * DAY), statusBaseUri: 'https://x/s', now,
     });
     mandateDb.set(m.payload.jti, { revoked: false, uses: 0, maxUses: 3 });
@@ -77,11 +93,16 @@ async function makeWorld(now: Date) {
     dcql: { credentials: [claimsQuery('aadhaar', VCT.AADHAAR, [['ResidentName', 'MaskedUID']])] }, purpose: { code: 'pds.ration_collection', text_en: 'December ration', text_hi: 'दिसंबर का राशन' },
   });
   const bundle = async (at = now): Promise<TrustBundle> => ({ syncedAt: at.toISOString(), registry, statusLists: [{ iss: SIM_ISSUERS.UIDAI, uri: LIST_URI, jwt: await listJwt(at) }] });
-  return { uidai, kamla, ravi, meena, thief, aadhaar, bits, IDX, registry, request, present, verify, mandate, device, offlineRequest, bundle, shop, shopKey };
+  return { uidai, kamla, ravi, meena, thief, agent, rogueAgent, aadhaar, bits, IDX, registry, request, requestJwt, present, verify, mandate, mandateDb, device, offlineRequest, bundle, shop, shopKey, hospitalKey, kavach, HOSPITAL_ORIGIN };
 }
 
 const outcome = (id: string, control: { ok: boolean }, attack: { ok: boolean; error?: { code: string; message: string } }): AttackOutcome =>
   ({ id, controlOk: control.ok, blocked: !attack.ok, code: attack.error?.code ?? 'accepted', detail: attack.error?.message ?? 'The attack was accepted' });
+/** Kavach attacks: blocked means the wallet refuses to share and names the expected danger. */
+const shield = (id: string, code: string, control: KavachAssessment, attack: KavachAssessment): AttackOutcome => {
+  const hit = attack.findings.find((f) => f.code === code && f.severity === 'danger');
+  return { id, controlOk: control.canShare, blocked: !attack.canShare && !!hit, code: hit ? code : attack.canShare ? 'accepted' : attack.findings[0]?.code ?? 'blocked', detail: hit ? explainFinding(hit, 'en') : 'Kavach did not name this danger' };
+};
 const caught = async (id: string, controlOk: boolean, f: () => Promise<unknown>): Promise<AttackOutcome> => {
   try { await f(); return { id, controlOk, blocked: false, code: 'accepted', detail: 'The attack was accepted' }; } catch (e) {
     return { id, controlOk, blocked: true, code: (e as { code?: string }).code ?? 'error', detail: (e as Error).message };
@@ -227,6 +248,130 @@ export function attackSuite(now = new Date()): Attack[] {
         const control = await verifySecureQr(await encodeSecureQr({ privateKey: uidai.privateKey, fields }), anchors).then(() => true, () => false);
         const forged = await encodeSecureQr({ privateKey: crook.privateKey, fields: { ...fields, dob: '02-11-1945' } });
         return caught('forged_secure_qr', control, () => verifySecureQr(forged, anchors));
+      },
+    },
+    {
+      id: 'widening_redelegation', expect: 'chain.attenuation_violated',
+      title: ['Widen a letter while passing it on', 'आगे देते समय अनुमति बढ़ा लेना'],
+      how: ['Ravi may pass his eye-care letter to Meena, but he hand-signs hers to also reveal Kamla\'s full date of birth.', 'रवि अपना पत्र मीना को दे सकते हैं, पर वे उसमें कमला की पूरी जन्मतिथि भी जोड़कर खुद हस्ताक्षर करते हैं।'],
+      run: async () => {
+        const x = await world();
+        const root = await x.mandate({ can_redelegate: true, max_depth: 2 });
+        const child = await x.mandate({ max_depth: 2 }, x.ravi, x.meena, { kind: 'human', name: 'Meena' }, root.payload);
+        const r0 = await x.request();
+        const control = await x.verify(await x.present(r0, x.meena.privateKey, { chain: [root.jwt, child.jwt] }), r0);
+        const wide = { ...child.payload, jti: `${child.payload.jti}-wide`, scope: { ...child.payload.scope, claims: { [VCT.AADHAAR]: ['ResidentName', 'AgeAbove75', 'Dob'] } } };
+        x.mandateDb.set(wide.jti, { revoked: false, uses: 0, maxUses: 3 });
+        const forged = await signJwt(wide as unknown as Record<string, unknown>, { key: x.ravi.privateKey, typ: MANDATE_TYP });
+        const r = await x.request({}, ['ResidentName', 'Dob']);
+        return outcome('widening_redelegation', control, await x.verify(await x.present(r, x.meena.privateKey, { chain: [root.jwt, forged] }), r));
+      },
+    },
+    {
+      id: 'revoked_letter', expect: 'status.revoked',
+      title: ['Use a letter after it was revoked', 'रद्द होने के बाद पत्र इस्तेमाल करना'],
+      how: ['Kamla revoked Ravi\'s letter after a family quarrel; he still holds the signed file and tries it.', 'झगड़े के बाद कमला ने रवि का पत्र रद्द किया; उनके पास हस्ताक्षरित फ़ाइल अब भी है।'],
+      run: async () => {
+        const x = await world(); const m = await x.mandate(); const r0 = await x.request();
+        const control = await x.verify(await x.present(r0, x.ravi.privateKey, { chain: [m.jwt] }), r0);
+        x.mandateDb.set(m.payload.jti, { ...x.mandateDb.get(m.payload.jti)!, revoked: true });
+        const r = await x.request();
+        return outcome('revoked_letter', control, await x.verify(await x.present(r, x.ravi.privateKey, { chain: [m.jwt] }), r));
+      },
+    },
+    {
+      id: 'overused_letter', expect: 'status.exhausted',
+      title: ['Use a letter more times than allowed', 'तय सीमा से ज़्यादा बार पत्र चलाना'],
+      how: ['The letter allows 3 uses. All 3 are spent; Ravi tries a fourth time at another hospital counter.', 'पत्र 3 बार के लिए है। तीनों हो चुके; रवि चौथी बार कोशिश करते हैं।'],
+      run: async () => {
+        const x = await world(); const m = await x.mandate(); const r0 = await x.request();
+        const control = await x.verify(await x.present(r0, x.ravi.privateKey, { chain: [m.jwt] }), r0);
+        x.mandateDb.set(m.payload.jti, { revoked: false, uses: 3, maxUses: 3 });
+        const r = await x.request();
+        return outcome('overused_letter', control, await x.verify(await x.present(r, x.ravi.privateKey, { chain: [m.jwt] }), r));
+      },
+    },
+    {
+      id: 'rogue_agent', expect: 'agent.unregistered',
+      title: ['An unregistered AI agent acts for Kamla', 'अपंजीकृत AI एजेंट कमला की ओर से'],
+      how: ['A letter that allows AI agents is handed to an unknown "assistant" app instead of the registered Sahayak.', 'AI एजेंट वाला पत्र पंजीकृत सहायक की जगह किसी अनजान "असिस्टेंट" ऐप को दिया जाता है।'],
+      run: async () => {
+        const x = await world(); const r = await x.request();
+        const good = await x.mandate({ allow_agents: true }, x.kamla, x.agent, { kind: 'ai_agent', name: 'Sahayak AI', agent_id: 'agent:sahayak' });
+        const bad = await x.mandate({ allow_agents: true }, x.kamla, x.rogueAgent, { kind: 'ai_agent', name: 'Sahayak AI', agent_id: 'agent:sahayak' });
+        const r2 = await x.request();
+        return outcome('rogue_agent', await x.verify(await x.present(r, x.agent.privateKey, { chain: [good.jwt] }), r), await x.verify(await x.present(r2, x.rogueAgent.privateKey, { chain: [bad.jwt] }), r2));
+      },
+    },
+    {
+      id: 'claim_smuggling', expect: 'vp.claims_unrequested',
+      title: ['Push extra data on a verifier', 'सत्यापक पर बिना माँगा डेटा थोपना'],
+      how: ['A tampered wallet app adds Kamla\'s full birth date to an answer that only asked "over 75?". The hospital must not take what it did not ask for.', 'एक बदला हुआ ऐप "75+?" के जवाब में पूरी जन्मतिथि जोड़ देता है। अस्पताल बिना माँगा डेटा नहीं लेता।'],
+      run: async () => {
+        const x = await world(); const r = await x.request();
+        const extra = await buildVpToken({ request: r, key: x.kamla.privateKey, now, selections: [{ queryId: 'aadhaar', sdJwt: x.aadhaar, claims: ['ResidentName', 'AgeAbove75', 'Dob'] }] });
+        return outcome('claim_smuggling', await x.verify(await x.present(r, x.kamla.privateKey), r), await x.verify(extra, r));
+      },
+    },
+    {
+      id: 'alg_none', expect: 'sdjwt.issuer',
+      title: ['Mint an Aadhaar card with no signature', 'बिना हस्ताक्षर का आधार कार्ड बनाना'],
+      how: ['The classic JWT attack: set the issuer header to alg "none", put the fraudster\'s key in cnf, keep the real disclosures.', 'पुराना JWT हमला: हेडर में alg "none", cnf में ठग की कुंजी, खुलासे वही।'],
+      run: async () => {
+        const x = await world(); const r = await x.request();
+        const parts = splitSdJwt(x.aadhaar);
+        const { payload, header } = peekJwt(parts.jwt, 'x');
+        const unsigned = `${b64u.encode(utf8(JSON.stringify({ ...header, alg: 'none' })))}.${b64u.encode(utf8(JSON.stringify({ ...payload, cnf: { jwk: x.thief.publicJwk } })))}.`;
+        const forged = joinSdJwt(unsigned, parts.disclosures);
+        return outcome('alg_none', await x.verify(await x.present(r, x.kamla.privateKey), r), await x.verify(await x.present(r, x.thief.privateKey, { sdJwt: forged }), r));
+      },
+    },
+    {
+      id: 'lookalike_verifier', expect: 'verifier.lookalike',
+      title: ['Impersonate the hospital with a lookalike name', 'मिलते-जुलते नाम से अस्पताल बनना'],
+      how: ['A QR from "Drishti Eye HospitaI" (capital I, not l) with id ovse:drishti-eye-hospitaI asks Kamla to verify her age.', '"Drishti Eye HospitaI" (l की जगह बड़ा I) वाला QR कमला से उम्र सत्यापित करने को कहता है।'],
+      run: async () => {
+        const x = await world();
+        const fake = await createRequestObject({
+          key: x.thief.privateKey, embedJwk: x.thief.publicJwk, clientId: 'ovse:drishti-eye-hospitaI', clientName: 'Drishti Eye HospitaI, Jhunjhunu', category: ['hospital'], state: 'RJ',
+          responseUri: 'https://drishti-eye-hospitaI.example/r', dcql: { credentials: [claimsQuery('aadhaar', VCT.AADHAAR, [['ResidentName', 'AgeAbove75']])] },
+          purpose: { code: 'healthcare.appointment', text_en: 'Eye check', text_hi: 'नेत्र जाँच' }, now,
+        });
+        return shield('lookalike_verifier', 'verifier.lookalike', await x.kavach((await x.requestJwt()).jwt), await x.kavach(fake.jwt));
+      },
+    },
+    {
+      id: 'homoglyph_scam', expect: 'purpose.pressure_language',
+      title: ['Hide a threat from the scam filter', 'धमकी को स्कैम फ़िल्टर से छिपाना'],
+      how: ['"Yоur Аadhaar will be ѕuspended — verify іmmediately" written with Cyrillic letters and zero-width spaces, which a plain word filter misses.', 'सिरिलिक अक्षरों और अदृश्य स्पेस से लिखा "आधार निलंबित होगा, तुरंत सत्यापित करें", जिसे सादा शब्द-फ़िल्टर नहीं पकड़ता।'],
+      run: async () => {
+        const x = await world();
+        const scare = 'Y\u043Eur \u0410adhaar will be \u0455us\u200Bpended \u2014 verify \u0456mmediately';
+        return shield('homoglyph_scam', 'purpose.pressure_language', await x.kavach((await x.requestJwt()).jwt), await x.kavach((await x.requestJwt({ text_en: scare })).jwt));
+      },
+    },
+    {
+      id: 'response_uri_hijack', expect: 'request.response_uri_unregistered',
+      title: ['Divert the answer to another server', 'जवाब किसी और सर्वर पर मोड़ना'],
+      how: ['A genuine, hospital-signed request whose response address points to evil.example (a forged Host header on the hospital\'s own server produced exactly this).', 'अस्पताल का असली हस्ताक्षरित अनुरोध, पर जवाब का पता evil.example (अस्पताल के सर्वर पर नकली Host हेडर से ठीक यही बनता था)।'],
+      run: async () => {
+        const x = await world();
+        return shield('response_uri_hijack', 'request.response_uri_unregistered', await x.kavach((await x.requestJwt()).jwt), await x.kavach((await x.requestJwt({}, undefined, 'https://evil.example/api/ovse/requests/r1/response')).jwt));
+      },
+    },
+    {
+      id: 'log_rewrite', expect: 'log.inconsistent',
+      title: ['Rewrite the transparency log', 'पारदर्शिता लॉग का इतिहास बदलना'],
+      how: ['The registry quietly replaces the 4th logged event (a revocation) and publishes a new tree head. Kamla\'s wallet remembers yesterday\'s head and asks for a consistency proof.', 'रजिस्ट्री चुपचाप चौथी घटना (एक रद्दीकरण) बदल देती है। कमला का वॉलेट कल का हेड याद रखता है और संगति-प्रमाण माँगता है।'],
+      run: async () => {
+        const events = await Promise.all(Array.from({ length: 10 }, (_, i) => leafHash(utf8(`event ${i}`))));
+        const honest = await MerkleLog.from(events.slice(0, 8));
+        const seen = await honest.root(); // signed head the wallet saw yesterday (size 8)
+        for (const e of events.slice(8)) await honest.append(e);
+        const controlOk = await verifyConsistency(8, 10, seen, await honest.root(), await honest.consistencyProof(8));
+        const rewritten = await MerkleLog.from([...events.slice(0, 3), await leafHash(utf8('event 3 (rewritten)')), ...events.slice(4)]);
+        const ok = await verifyConsistency(8, 10, seen, await rewritten.root(), await rewritten.consistencyProof(8));
+        return { id: 'log_rewrite', controlOk, blocked: !ok, code: ok ? 'accepted' : 'log.inconsistent', detail: ok ? 'The rewritten log passed' : 'The new tree head does not extend the one the wallet saw: history was changed' };
       },
     },
   ];

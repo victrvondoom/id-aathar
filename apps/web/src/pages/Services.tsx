@@ -1,10 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import * as C from '@pratinidhi/core';
 import { api } from '../lib/api';
 import { useLang } from '../lib/i18n';
 import { loadWallet, type Wallet } from '../lib/store';
+import { clearDetour, forgetLastRequest, loadDetour, loadLastRequest, saveDetour, saveLastRequest, type JourneyResponse } from '../lib/seva';
+import { DimensionList, JourneyPanel } from '../ui/JourneyPanel';
 import { Shell } from '../ui/Shell';
+import { VoiceGuide } from '../ui/VoiceGuide';
+import { getActivity, migrateLegacyActivity, recordActivity } from '../lib/activity';
 
 const PROFILES = {
   kamla: { name: 'Kamla Devi', hi: 'कमला देवी' },
@@ -71,7 +75,20 @@ export function ServicesPage() {
   const [requestError, setRequestError] = useState('');
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [simulate, setSimulate] = useState<C.SimulatedScenario>('confirm');
+  const [detourAsk, setDetourAsk] = useState<{ serviceId: string; label: C.ServiceText } | null>(null);
+  const [detour, setDetour] = useState(loadDetour);
+  const [journeyView, setJourneyView] = useState<JourneyResponse | null>(null);
+  const detourHeading = useRef<HTMLHeadingElement>(null);
   const published = catalogue?.policies.find((p) => p.id === selectedId);
+  // A request reference from the URL (after consent, or from the agent) or the last one made on this device.
+  const fresh = params.get('fresh') === '1';
+  const last = fresh ? null : loadLastRequest(profile, selectedId);
+  const journeyRef = fresh ? null : params.get('journey') ?? last?.ref ?? null;
+  const resume = catalogue ? C.resumeSevaJourney(detour, profile, selectedId, catalogue.policies) : { kind: 'none' as const };
+  const origin = detour && catalogue?.policies.find((p) => p.id === detour.originServiceId);
+  useEffect(() => { if (detourAsk) detourHeading.current?.focus(); }, [detourAsk]);
+  useEffect(() => { void migrateLegacyActivity(profile).catch(() => {}); }, [profile]);
 
   useEffect(() => {
     let live = true;
@@ -107,19 +124,46 @@ export function ServicesPage() {
   }, [published, wallet, profile]);
 
   const choose = (service: string, resident: Profile = profile) => {
-    setPlan(null); setRequestError('');
+    setPlan(null); setRequestError(''); setDetourAsk(null); setJourneyView(null);
     setParams({ profile: resident, service });
+  };
+  /** The resident explicitly chose to get a prerequisite first; remember where to come back to. */
+  const startDetour = (serviceId: string) => {
+    if (!published || !plan) return;
+    const saved: C.SavedSevaJourney = { v: 1, profile, originServiceId: published.id, originPolicyVersion: published.version, originPolicyDigest: published.digest, detourServiceId: serviceId, startedAt: new Date().toISOString() };
+    saveDetour(saved); setDetour(saved); choose(serviceId);
+  };
+  const cancelDetour = () => {
+    const back = detour?.originServiceId;
+    clearDetour(); setDetour(null);
+    if (back) choose(back);
+  };
+  const startAgain = () => {
+    forgetLastRequest(profile, selectedId); setJourneyView(null);
+    setParams({ profile, service: selectedId, fresh: '1', ...(journeyRef ? { previous: journeyRef } : {}) });
   };
 
   const review = async () => {
     if (!published || !plan || !catalogue?.enabled || busy || !['ready', 'needs-upgrade'].includes(plan.status)) return;
     setBusy(true); setRequestError('');
     try {
+      // Import the old navigation pointer before a new request replaces it.
+      await migrateLegacyActivity(profile).catch(() => {});
       const result = await api<ServiceRequest>(`/api/services/${encodeURIComponent(published.id)}/requests`, {
         policyVersion: published.version,
         policyDigest: plan.policyDigest,
+        ...(simulate !== 'confirm' ? { simulate } : {}),
       });
       if (result.policy_digest !== plan.policyDigest) throw new Error(t('The request does not match the policy you reviewed. Reload and try again.', 'अनुरोध आपकी देखी गई नीति से मेल नहीं खाता। दोबारा लोड करके प्रयास करें।'));
+      // Remember the reference (not the token or any identity data) so a reload can resume this request.
+      saveLastRequest({ profile, serviceId: published.id, ref: result.id, requestUri: result.request_uri, at: new Date().toISOString() });
+      const previous = params.get('previous');
+      const earlier = previous ? await getActivity(profile, previous).catch(() => undefined) : undefined;
+      await recordActivity({ profile, serviceId: published.id, ref: result.id, requestUri: result.request_uri,
+        policyVersion: published.version, policyDigest: result.policy_digest, verifierId: published.verifierId,
+        ...(earlier?.serviceId === published.id ? { previousRef: earlier.ref } : {}),
+      }).catch(() => {});
+      if (detour?.profile === profile && detour.originServiceId === published.id) { clearDetour(); setDetour(null); }
       nav(`/wallet/${profile}?request_uri=${encodeURIComponent(result.request_uri)}`);
     } catch (e) { setRequestError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
@@ -143,7 +187,10 @@ export function ServicesPage() {
             </select>
           </label>
         </div>
+        <Link className="btn-ghost mt-3 inline-flex" to={`/activity?profile=${profile}`}>{t('My services', 'मेरी सेवाएँ')} →</Link>
       </section>
+
+      {fresh && <p className="card mb-4 border-violet text-sm" role="status" data-testid="service-fresh-review">{t('This is a fresh plan. Earlier requests stay in My services. You will review and approve again before anything is shared.', 'यह नई योजना है। पुराने अनुरोध मेरी सेवाएँ में रहते हैं। कुछ साझा होने से पहले आप दोबारा समीक्षा और स्वीकृति देंगे।')}</p>}
 
       {loadError && <div role="alert" className="card mb-4 border-sindoor">
         <p className="font-semibold">{t('The service catalogue could not be loaded.', 'सेवाओं की सूची लोड नहीं हुई।')}</p>
@@ -152,6 +199,25 @@ export function ServicesPage() {
       </div>}
       {!catalogue && !loadError && <p role="status" className="card">{t('Loading services…', 'सेवाएँ लोड हो रही हैं…')}</p>}
       {catalogue && !catalogue.enabled && <p role="status" className="card mb-4 border-haldi bg-haldi-soft">{t('You can explore policies, but demo request creation is disabled on this server.', 'आप नीतियाँ देख सकते हैं, लेकिन इस सर्वर पर डेमो अनुरोध बनाना बंद है।')}</p>}
+
+      {resume.kind === 'in-detour' && origin && <section className="card mb-5 border-2 border-violet" role="region" aria-labelledby="detour-h" data-testid="seva-detour">
+        <h2 id="detour-h" className="text-lg font-bold">{t(`Getting a card needed for: ${origin.title.en}`, `इसके लिए आवश्यक कार्ड ले रहे हैं: ${origin.title.hi}`)}</h2>
+        <p className="mt-1 text-sm">{t(`For ${PROFILES[profile].name}. After the card is in this wallet, come back and the plan will be rebuilt from the current cards. Nothing is issued or shared without your approval.`, `${PROFILES[profile].hi} के लिए। कार्ड इस वॉलेट में आने के बाद लौटें; योजना वर्तमान कार्डों से दोबारा बनेगी। आपकी स्वीकृति के बिना कुछ जारी या साझा नहीं होता।`)}</p>
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+          <button className="btn-ghost" onClick={() => choose(origin.id)}>{t(`Back to ${origin.title.en}`, `${origin.title.hi} पर लौटें`)}</button>
+          <button className="btn-ghost" onClick={cancelDetour}>{t('Cancel this detour', 'यह बीच का चरण रद्द करें')}</button>
+        </div>
+      </section>}
+      {resume.kind === 'return' && detour?.detourServiceId && origin && selectedId === origin.id && <section className={`card mb-5 border-2 ${resume.policyChanged ? 'border-sindoor' : 'border-teal'}`} role="status" data-testid="seva-returned">
+        <p className="font-semibold">{t(`Back to ${origin.title.en}. The plan below was rebuilt from the cards in this wallet now.`, `${origin.title.hi} पर वापस। नीचे की योजना इस वॉलेट के वर्तमान कार्डों से दोबारा बनी है।`)}</p>
+        {resume.policyChanged && <p className="mt-1 font-semibold text-sindoor" data-testid="seva-policy-changed">{t('This service changed its policy since you started. Review the evidence again before continuing.', 'शुरू करने के बाद इस सेवा की नीति बदल गई। आगे बढ़ने से पहले प्रमाण फिर से देखें।')}</p>}
+        <button className="btn-ghost mt-2" onClick={() => { clearDetour(); setDetour(null); }}>{t('Dismiss', 'हटाएँ')}</button>
+      </section>}
+      {resume.kind === 'other-profile' && detour && <p className="card mb-5 text-sm" data-testid="seva-other-profile">{t(`A paused journey belongs to ${PROFILES[detour.profile as Profile]?.name ?? 'another resident'}. It is not used for ${PROFILES[profile].name}.`, `एक रुका हुआ काम ${PROFILES[detour.profile as Profile]?.hi ?? 'दूसरे निवासी'} का है। ${PROFILES[profile].hi} के लिए इसका उपयोग नहीं होता।`)}</p>}
+
+      {catalogue && journeyRef && <JourneyPanel key={`${profile}:${journeyRef}`} profile={profile} rid={journeyRef} principalName={t(PROFILES[profile].name, PROFILES[profile].hi)}
+        walletReceipts={wallet?.receipts ?? []} requestUri={last?.ref === journeyRef ? last.requestUri : undefined}
+        onOpenWallet={(uri) => nav(`/wallet/${profile}?request_uri=${encodeURIComponent(uri)}`)} onStartAgain={startAgain} onView={setJourneyView} />}
 
       {catalogue && <div className="grid items-start gap-5 md:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)]">
         <section aria-labelledby="service-choice">
@@ -169,6 +235,7 @@ export function ServicesPage() {
 
         <section className="card min-w-0" aria-labelledby="service-plan-title" data-testid="service-plan">
           <h2 id="service-plan-title" className="text-xl font-bold">{t('2. Review the evidence needed', '2. आवश्यक प्रमाण देखें')}</h2>
+          <p className="mt-2 inline-block rounded-full border border-dashed border-violet px-3 py-1 text-xs font-semibold text-violet" data-testid="preview-badge">{t('Preview on this device · not verified', 'इस उपकरण पर पूर्वावलोकन · सत्यापित नहीं')}</p>
           {!published && <p role="alert" className="mt-3">{t('That service is not in this catalogue. Choose one from the list.', 'यह सेवा सूची में नहीं है। सूची में से कोई सेवा चुनें।')}</p>}
           {published && !plan && !planError && <p role="status" className="mt-3">{t('Checking the cards stored on this device…', 'इस उपकरण में रखे कार्ड जाँच रहे हैं…')}</p>}
           {planError && <div role="alert" className="mt-3 rounded-xl bg-sindoor-soft p-3 text-sindoor">
@@ -219,10 +286,34 @@ export function ServicesPage() {
             {plan.issues.length > 0 && <ul className="mt-4 space-y-2 text-sm">{plan.issues.map((issue) => <li key={`${issue.queryId}:${issue.code}`} className="rounded-xl bg-haldi-soft p-3">{issue.message[lang]}</li>)}</ul>}
             <p className="mt-4 rounded-xl bg-[#f7f6fa] p-3 text-sm">{published.notice[lang]}</p>
 
-            {plan.nextSteps.length > 0 && <div className="mt-4" data-testid="service-next-steps">
-              <h3 className="font-semibold">{t('Get the missing card first', 'पहले आवश्यक कार्ड लें')}</h3>
-              {plan.nextSteps.map((step) => <button key={step.serviceId} className="btn-ghost mt-2 w-full" disabled={busy} onClick={() => choose(step.serviceId)}>{step.label[lang]} →</button>)}
+            {plan.missingCredentials.includes(C.VCT.AADHAAR) && <div className="mt-4 rounded-xl border-2 border-haldi p-3" data-testid="service-missing-aadhaar">
+              <h3 className="font-semibold">{t(`${PROFILES[profile].name}’s Aadhaar card is not in this wallet yet`, `${PROFILES[profile].hi} का आधार कार्ड अभी इस वॉलेट में नहीं है`)}</h3>
+              <p className="mt-1 text-sm">{t('Every service here starts from the Aadhaar card. Download it in the wallet (face check, simulated in this demo), then come back to this plan.', 'यहाँ हर सेवा आधार कार्ड से शुरू होती है। वॉलेट में इसे डाउनलोड करें (चेहरा जाँच, इस डेमो में सिम्युलेटेड), फिर इस योजना पर लौटें।')}</p>
+              <Link className="btn-primary mt-2 block w-full text-center" to={`/wallet/${profile}?return=${encodeURIComponent(`/services?profile=${profile}&service=${selectedId}`)}`}>{t('Get the Aadhaar card in the wallet', 'वॉलेट में आधार कार्ड लें')}</Link>
             </div>}
+            {plan.nextSteps.length > 0 && !plan.missingCredentials.includes(C.VCT.AADHAAR) && <div className="mt-4" data-testid="service-next-steps">
+              <h3 className="font-semibold">{t('Get the missing card first', 'पहले आवश्यक कार्ड लें')}</h3>
+              <p className="mt-1 text-sm">{t('This service also needs an Ayushman (PM-JAY) card, which is not in this wallet.', 'इस सेवा के लिए आयुष्मान (PM-JAY) कार्ड भी चाहिए, जो इस वॉलेट में नहीं है।')}</p>
+              {!detourAsk && plan.nextSteps.map((step) => <button key={step.serviceId} className="btn-ghost mt-2 w-full" disabled={busy} onClick={() => setDetourAsk(step)}>{step.label[lang]} →</button>)}
+              {detourAsk && <div className="mt-2 rounded-xl border-2 border-violet p-3" data-testid="detour-confirm">
+                <h4 ref={detourHeading} tabIndex={-1} className="font-semibold">{t(`Get “${detourAsk.label.en}” first?`, `पहले “${detourAsk.label.hi}” लें?`)}</h4>
+                <p className="mt-1 text-sm">{t(`You will review that request separately in ${PROFILES[profile].name}’s wallet. Afterwards you come back here to ${published.title.en}, and the plan is checked again. No card is issued automatically.`, `आप वह अनुरोध ${PROFILES[profile].hi} के वॉलेट में अलग से देखेंगे। उसके बाद आप यहाँ ${published.title.hi} पर लौटेंगे और योजना फिर जाँची जाएगी। कोई कार्ड अपने-आप जारी नहीं होता।`)}</p>
+                <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                  <button className="btn-primary" onClick={() => startDetour(detourAsk.serviceId)}>{t('Yes, get this card first', 'हाँ, पहले यह कार्ड लें')}</button>
+                  <button className="btn-ghost" onClick={() => setDetourAsk(null)}>{t('Not now', 'अभी नहीं')}</button>
+                </div>
+              </div>}
+            </div>}
+            <details className="mt-4 rounded-xl border border-line p-3 text-sm">
+              <summary className="cursor-pointer font-semibold">{t('Demo setting: simulated service outcome', 'डेमो सेटिंग: सिम्युलेटेड सेवा परिणाम')}</summary>
+              <p className="mt-1">{t('There is no real service connection. Choose how the simulated service desk answers after verification.', 'कोई वास्तविक सेवा कनेक्शन नहीं है। चुनें कि सत्यापन के बाद सिम्युलेटेड सेवा डेस्क कैसे उत्तर दे।')}</p>
+              <select aria-label={t('Simulated service outcome', 'सिम्युलेटेड सेवा परिणाम')} className="mt-2 w-full rounded-xl border border-line bg-white px-3 py-2" value={simulate} onChange={(e) => setSimulate(e.target.value as C.SimulatedScenario)}>
+                <option value="confirm">{t('Confirms after a short wait', 'थोड़ी देर बाद पुष्टि')}</option>
+                <option value="pending">{t('Acknowledges but never confirms', 'प्राप्ति स्वीकारता है, पुष्टि नहीं करता')}</option>
+                <option value="fail">{t('Fails (e.g. slot no longer available)', 'विफल (जैसे स्लॉट उपलब्ध नहीं)')}</option>
+              </select>
+            </details>
+            <DimensionList view={C.deriveJourney({ preview: { status: plan.status } })} testid="preview-dimensions" />
             {requestError && <p role="alert" className="mt-3 rounded-xl bg-sindoor-soft p-3 text-sm text-sindoor">{requestError}</p>}
             <div className="mt-5 flex flex-col gap-2">
               {(plan.status === 'ready' || plan.status === 'needs-upgrade') && <button className="btn-primary w-full" disabled={busy || !catalogue.enabled} onClick={review}>
@@ -232,6 +323,15 @@ export function ServicesPage() {
               {!busy && <Link className="btn-ghost w-full" to={`/wallet/${profile}`}>{t('Open this wallet', 'यह वॉलेट खोलें')}</Link>}
             </div>
             <p className="mt-3 text-xs text-[#6b6780]">{t('Continuing sends only the public policy version and fingerprint. Your wallet asks for consent before sharing identity evidence.', 'आगे बढ़ने पर केवल सार्वजनिक नीति का संस्करण और फ़िंगरप्रिंट भेजा जाता है। पहचान प्रमाण साझा करने से पहले वॉलेट सहमति माँगता है।')}</p>
+            <VoiceGuide answers={{
+              status: journeyView
+                ? `${journeyView.journey.summary[lang]}. ${journeyView.journey.dimensions.map((d) => `${d.label[lang]}: ${d.detail[lang]}`).join(' ')}`
+                : `${STATUS[plan.status].title[lang]}. ${t('This is a preview on this device; nothing has been verified.', 'यह इस उपकरण पर पूर्वावलोकन है; कुछ भी सत्यापित नहीं हुआ।')}`,
+              needed: `${published.title[lang]}: ${published.requirements.map((r) => `${C.CREDENTIAL_NAMES[r.vct]?.[lang] ?? r.vct} — ${r.claims.map((c) => C.claimLabel(r.vct, c, lang)).join(', ')}`).join('. ')}.${plan.missingCredentials.length ? ' ' + t(`Missing: ${plan.missingCredentials.map((v) => C.CREDENTIAL_NAMES[v]?.en ?? v).join(', ')}.`, `नहीं है: ${plan.missingCredentials.map((v) => C.CREDENTIAL_NAMES[v]?.hi ?? v).join(', ')}।`) : ''}`,
+              next: journeyView ? journeyView.journey.next[lang] : plan.missingCredentials.length
+                ? t('First get the missing card. Then come back here and review the request in the wallet.', 'पहले आवश्यक कार्ड लें। फिर यहाँ लौटकर वॉलेट में अनुरोध देखें।')
+                : C.STAGE.planning.next[lang],
+            }} />
           </>}
         </section>
       </div>}

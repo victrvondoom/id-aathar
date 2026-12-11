@@ -1,0 +1,14 @@
+node_modules
+**/node_modules
+.git
+.github
+.agent
+data
+**/data
+test-results
+playwright-report
+docs/screenshots
+apps/web/dist
+*.log
+.env
+.env.*

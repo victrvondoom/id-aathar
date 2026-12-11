@@ -1,21 +1,12 @@
 import * as C from '@pratinidhi/core';
-import { api } from './api';
+import { api, directPost } from './api';
 import { log, saveWallet, type StoredCredential, type Wallet } from './store';
+import { getActivity, recordActivity, type ReceiptCheck } from './activity';
+import { registry, cachedRegistry } from './trust';
+export { registry, cachedRegistry } from './trust';
 
 const PREAUTH = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
 const statusBase = () => `${location.origin}/api/status/mandates`;
-let registryCache: C.RegistrySnapshot | null = null;
-export async function registry() {
-  if (!registryCache) {
-    registryCache = await api<C.RegistrySnapshot>('/api/registry');
-    // Cached so the wallet can authenticate an offline shop with no network.
-    localStorage.setItem('registry-cache', JSON.stringify(registryCache));
-  }
-  return registryCache;
-}
-export function cachedRegistry(): C.RegistrySnapshot | null {
-  return registryCache ?? JSON.parse(localStorage.getItem('registry-cache') ?? 'null');
-}
 
 /** OID4VCI pre-authorised code flow. `copies` extra pairwise copies are batch-issued, each to a fresh key. */
 export async function receiveCredential(w: Wallet, code: string, issuer: string, copies = 0) {
@@ -58,9 +49,14 @@ export async function secureQrAnchors(): Promise<C.SecureQrAnchor[]> {
 export async function previewSecureQr(qr: string) {
   return C.verifySecureQr(qr, await secureQrAnchors());
 }
-/** Exchange a verified Secure QR + registered mobile for an Aadhaar VC (3 pairwise copies). */
-export async function importSecureQr(w: Wallet, qr: string, mobile: string) {
-  const offer = await api('/api/issuers/uidai/secure-qr/offer', { qr, mobile });
+export type SecureQrChallenge = { challenge: string; sent_to: string; expires_in: number; simulated_sms?: { to: string; text: string; code: string } };
+/** Step 1: the issuer checks the mobile against the hash inside the QR, then sends a one-time code to it. */
+export async function requestSecureQrOtp(qr: string, mobile: string) {
+  return api<SecureQrChallenge>('/api/issuers/uidai/secure-qr/otp', { qr, mobile });
+}
+/** Step 2: the code proves the person holds that phone now; exchange it for an Aadhaar VC (3 pairwise copies). */
+export async function completeSecureQr(w: Wallet, challenge: string, code: string) {
+  const offer = await api('/api/issuers/uidai/secure-qr/offer', { challenge, code });
   await receiveCredential(w, offer.grants[PREAUTH]['pre-authorized_code'], C.SIM_ISSUERS.UIDAI, 3);
 }
 export async function demoSecureQr(residentId: string) {
@@ -83,6 +79,11 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   const reg = await registry();
   const { request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.jwk ?? null, new Date());
   const registration = trust === 'registered' ? reg.ovses.find((o) => o.id === request.client_id) ?? null : null;
+  if (trust === 'registered' && request.purpose.service && await getActivity(w.profile, ridOf(request)).catch(() => undefined)) {
+    await recordActivity({ profile: w.profile, ref: ridOf(request), serviceId: request.purpose.service.id,
+      requestExpiresAt: new Date(request.exp * 1000).toISOString(),
+    }).catch(() => {});
+  }
 
   // Seva previews the selected resident's own cards. Do not silently switch to a different
   // principal's held mandate at handoff. Delegation remains available in the existing wallet flow.
@@ -93,7 +94,7 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   if (cover) {
     const mandate = C.decodeMandate(cover.bundle.chain[cover.bundle.chain.length - 1]!);
     const held = cover.bundle.credentials.map((c, i) => ({ id: `m${i}`, vct: c.vct, sdJwt: c.sdJwt, key: w.key }));
-    const assessment = await C.assessRequest({ request, trust, registration, held, mandateScope: mandate.scope, now: new Date() });
+    const assessment = await C.assessRequest({ request, trust, registration, held, mandateScope: mandate.scope, registry: reg, now: new Date() });
     return { jwt, request, trust, registration, assessment, rid: ridOf(request), held, onBehalf: { bundle: cover.bundle, jti: cover.jti, mandate } };
   }
 
@@ -118,8 +119,18 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
     }
     held.push({ id: chosen.id, vct, sdJwt: chosen.sdJwt, key: chosen.key ?? w.key, pairwise: chosen.pairwise });
   }
-  const assessment = await C.assessRequest({ request, trust, registration, held, now: new Date() });
+  const assessment = await C.assessRequest({ request, trust, registration, held, registry: reg, now: new Date() });
   return { jwt, request, trust, registration, assessment, rid: ridOf(request), held };
+}
+
+/** A bounded compact receipt can be retained as untrusted evidence, never rendered from this peek. */
+function plausibleReceipt(token: unknown): token is string {
+  if (typeof token !== 'string' || token.length > 65536 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) return false;
+  try {
+    const { header, payload } = C.peekJwt(token, 'receipt');
+    return header.typ === C.RECEIPT_TYP && typeof payload.iss === 'string' && payload.iss.length > 0 && payload.iss.length <= 512
+      && typeof payload.jti === 'string' && payload.jti.length > 0 && payload.jti.length <= 256;
+  } catch { return false; }
 }
 
 export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: string[]; presence?: string } = {}) {
@@ -130,12 +141,65 @@ export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: s
     chain: r.onBehalf?.bundle.chain, ...extras,
     selections: r.assessment.plan.map((p, i) => ({ queryId: p.queryId, sdJwt: picked[i]!.sdJwt, claims: p.claims })),
   });
-  const res = await api(r.request.response_uri, { vp_token: vp });
-  if (res.receipt) w.receipts = [res.receipt, ...w.receipts];
-  await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status, ...(r.onBehalf ? { on_behalf_of: r.onBehalf.bundle.principalName } : {}), ...(picked[0]?.pairwise ? { copy: 'pairwise' } : {}) });
-  if (res.offer) await receiveCredential(w, res.offer, C.SIM_ISSUERS.NHA);
+  const res = await directPost(r.request.response_uri, vp, r.request.state);
+  const presentationDigest = await C.sha256b64u(C.canonicalJson(vp));
+  const expected: C.ReceiptExpectation = { verifierId: r.request.client_id, service: r.request.purpose.service, presentationDigest };
+  let receiptCheck: ReceiptCheck | undefined;
+  let receiptWarning: string | undefined;
+  let storageWarning: string | undefined;
+  if (res.receipt !== undefined && res.receipt !== null) {
+    const receiptHash = typeof res.receipt === 'string' && res.receipt.length <= 65536 ? await C.sha256b64u(res.receipt) : undefined;
+    const base = { at: new Date().toISOString(), ...(receiptHash ? { receiptHash } : {}) };
+    if (!plausibleReceipt(res.receipt)) {
+      receiptWarning = 'receipt.malformed';
+      receiptCheck = { ...base, state: 'invalid', code: receiptWarning };
+    } else {
+      // Persist the server's evidence before any network/signature check. Retention does not
+      // make it trusted: every History card and activity check still verifies it independently.
+      if (!w.receipts.includes(res.receipt)) w.receipts = [res.receipt, ...w.receipts];
+      // Keep the request binding with the receipt even when its activity row is removed.
+      // These expectations come from the inspected request and actual presentation, never
+      // from unverified receipt fields. Preserve a previously recorded association on repeats.
+      w.receiptExpectations = { ...w.receiptExpectations, [receiptHash!]: w.receiptExpectations?.[receiptHash!] ?? expected };
+      try { await saveWallet(w); } catch { storageWarning = 'wallet.evidence_not_saved'; }
+      let reg: C.RegistrySnapshot | null;
+      try { reg = await registry(); } catch { reg = cachedRegistry(); }
+      if (!reg) {
+        receiptWarning = 'receipt.trust_unavailable';
+        receiptCheck = { ...base, state: 'unavailable', code: receiptWarning };
+      } else {
+        try {
+          const receipt = await C.verifyRegisteredReceipt(res.receipt, reg, new Date(), expected);
+          receiptCheck = { ...base, state: 'checked', receiptJti: receipt.jti };
+        } catch (e) {
+          receiptWarning = e instanceof C.ProtocolError ? e.code : 'receipt.invalid';
+          const unavailable = ['receipt.issuer_unknown', 'receipt.registry_invalid', 'receipt.key_invalid'].includes(receiptWarning);
+          receiptCheck = { ...base, state: unavailable ? 'unavailable' : 'invalid', code: receiptWarning };
+        }
+      }
+    }
+  } else if (res.status === 'verified') receiptWarning = 'receipt.missing';
+  try {
+    await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status, ...(r.onBehalf ? { on_behalf_of: r.onBehalf.bundle.principalName } : {}), ...(picked[0]?.pairwise ? { copy: 'pairwise' } : {}) });
+    // A credential offer is never accepted silently: the resident chooses (acceptOffer).
+    await saveWallet(w);
+    storageWarning = undefined; // The final save also recovers an earlier transient receipt write failure.
+  } catch { storageWarning = 'wallet.evidence_not_saved'; }
+  if (r.request.purpose.service) {
+    const service = r.request.purpose.service;
+    // The resident explicitly presented for this request. A bare URL never creates this association.
+    await recordActivity({ profile: w.profile, ref: r.rid, serviceId: service.id,
+      requestUri: `/api/ovse/requests/${r.rid}/object`, policyVersion: service.policy_version, policyDigest: service.policy_digest,
+      verifierId: r.request.client_id, presentationDigest, ...(receiptCheck ? { receiptCheck } : {}),
+    }).catch(() => { storageWarning ??= 'activity.not_saved'; });
+  }
+  return { ...res, ...(receiptWarning ? { receipt_warning: receiptWarning } : {}), ...(storageWarning ? { storage_warning: storageWarning } : {}) } as { status: string; result: C.VerificationResult; offer?: string; journey_ref?: string; receipt_warning?: string; storage_warning?: string };
+}
+
+/** The resident explicitly adds a card offered by a verifier (e.g. the NHA desk's Ayushman card). */
+export async function acceptOffer(w: Wallet, code: string, issuer: string = C.SIM_ISSUERS.NHA) {
+  await receiveCredential(w, code, issuer);
   await saveWallet(w);
-  return res as { status: string; result: C.VerificationResult; offer?: string };
 }
 
 // ---------------------------------------------------------------- Raksha asks

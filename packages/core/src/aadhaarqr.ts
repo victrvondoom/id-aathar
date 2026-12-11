@@ -7,6 +7,7 @@
  * The signature is SHA256withRSA by UIDAI over every byte before it. Text is ISO-8859-1.
  * This module decodes and verifies it locally: nothing leaves the device.
  */
+import { compress, decompress } from './compress';
 import { ProtocolError } from './errors';
 import { b64u, toHex, utf8 } from './encoding';
 
@@ -31,9 +32,8 @@ export interface SecureQrData {
 export interface SecureQrAnchor { name: string; spki: string /* base64url DER SubjectPublicKeyInfo */; simulated: boolean }
 export interface SecureQrVerified extends SecureQrData { signer: SecureQrAnchor }
 
-async function pipe(bytes: Uint8Array, stream: CompressionStream | DecompressionStream): Promise<Uint8Array> {
-  return new Uint8Array(await new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(stream)).arrayBuffer());
-}
+/** A Secure QR's payload (text fields + a ~1-3 KB JPEG 2000 photo) is far below this; a bigger one is a decompression bomb. */
+const MAX_SECURE_QR_BYTES = 64 * 1024;
 
 function decimalToBytes(s: string): Uint8Array {
   if (!/^\d{50,8000}$/.test(s)) throw new ProtocolError('secureqr.format', 'Not an Aadhaar Secure QR (expected a long number)');
@@ -60,7 +60,8 @@ function sniff(b: Uint8Array): string {
 export async function decodeSecureQr(qr: string): Promise<SecureQrData> {
   const raw = decimalToBytes(qr.trim());
   let data: Uint8Array;
-  try { data = await pipe(raw, new DecompressionStream('gzip')); } catch { throw new ProtocolError('secureqr.corrupt', 'QR data does not decompress'); }
+  try { data = await decompress(raw, 'gzip', MAX_SECURE_QR_BYTES, 'secureqr.too_large'); }
+  catch (e) { throw (e as ProtocolError).code === 'secureqr.too_large' ? e : new ProtocolError('secureqr.corrupt', 'QR data does not decompress'); }
   if (data.length < SIG_LEN + 40) throw new ProtocolError('secureqr.corrupt', 'QR data too short');
   const v = /^V(\d)$/.test(latin1(data.subarray(0, 2))) ? latin1(data.subarray(0, 2)) : null;
   const names: string[] = v ? ['version', ...V1_FIELDS, 'last_4_digits_mobile_no'] : [...V1_FIELDS];
@@ -174,7 +175,7 @@ export async function encodeSecureQr(args: {
   let o = 0; for (const p of parts) { body.set(p, o); o += p.length; }
   const sig = new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', args.privateKey, body));
   const all = new Uint8Array(body.length + sig.length); all.set(body); all.set(sig, body.length);
-  return bytesToDecimal(await pipe(all, new CompressionStream('gzip')));
+  return bytesToDecimal(await compress(all, 'gzip'));
 }
 
 export async function generateSecureQrSigner(): Promise<{ privateKey: CryptoKey; spki: string }> {

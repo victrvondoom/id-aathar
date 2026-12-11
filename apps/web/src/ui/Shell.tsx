@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useLang } from '../lib/i18n';
 
 export function Shell({ title, subtitle, children, tone = 'violet' }: { title: string; subtitle?: string; children: ReactNode; tone?: 'violet' | 'ink' }) {
@@ -25,11 +25,32 @@ export function Shell({ title, subtitle, children, tone = 'violet' }: { title: s
           {subtitle && <p className="opacity-85">{subtitle}</p>}
         </div>
       </header>
+      <OfflineBanner />
       <main className="mx-auto max-w-5xl px-4 py-6">{children}</main>
       <footer className="mx-auto max-w-5xl px-4 pb-8 text-sm text-[#6b6780]">
         {t('Demo build. UIDAI and NHA issuers here are simulated; residents, hospital and bank are fictional. Not affiliated with UIDAI or NHA.',
           'डेमो संस्करण। यहाँ UIDAI और NHA जारीकर्ता सिम्युलेटेड हैं; निवासी, अस्पताल और बैंक काल्पनिक हैं। UIDAI या NHA से संबद्ध नहीं।')}
       </footer>
+    </div>
+  );
+}
+
+/** Says plainly what still works with no signal: everything held on the phone, and QR-to-QR sharing. */
+function OfflineBanner() {
+  const { t } = useLang();
+  const [online, setOnline] = useState(() => navigator.onLine);
+  useEffect(() => {
+    const f = () => setOnline(navigator.onLine);
+    addEventListener('online', f); addEventListener('offline', f);
+    return () => { removeEventListener('online', f); removeEventListener('offline', f); };
+  }, []);
+  if (online) return null;
+  return (
+    <div role="status" data-testid="offline-banner" className="bg-[#FFF4D6] text-[#5c4300]">
+      <p className="mx-auto max-w-5xl px-4 py-2 text-sm font-semibold">
+        {t('No signal. Your cards and QR sharing still work; anything that needs the internet works again when signal returns.',
+          'सिग्नल नहीं है। आपके कार्ड और QR से साझा करना काम करते हैं; इंटरनेट वाले काम सिग्नल लौटने पर फिर चलेंगे।')}
+      </p>
     </div>
   );
 }

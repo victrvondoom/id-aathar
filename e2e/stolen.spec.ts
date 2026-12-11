@@ -87,12 +87,12 @@ test('stolen phone, no signal: guardian recovery, status list, offline QR shop, 
   await expect(await visit(fresh)).toContainText('Give ration');
   await context.setOffline(false); await newCtx.setOffline(false);
 
-  // 4. Attack console: ten real attacks, ten blocks, ten honest twins passing.
+  // 4. Attack console: every real attack blocked, every honest twin passing.
   const lab = await context.newPage();
   await lab.goto('/attacks');
-  await lab.getByRole('button', { name: /Run all 11 attacks/ }).click();
-  await expect(lab.getByTestId('attack-score')).toHaveText('11 / 11 blocked', { timeout: 20_000 });
-  await expect(lab.getByText('honest twin passed')).toHaveCount(11);
+  await lab.getByRole('button', { name: /Run all 21 attacks/ }).click();
+  await expect(lab.getByTestId('attack-score')).toHaveText('21 / 21 blocked', { timeout: 20_000 });
+  await expect(lab.getByText('honest twin passed')).toHaveCount(21);
   await lab.screenshot({ path: shot('18-attack-console'), fullPage: true });
   await shopCtx.close(); await newCtx.close();
 });

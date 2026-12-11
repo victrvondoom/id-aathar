@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as C from '@pratinidhi/core';
 import { Hash, Shell } from '../ui/Shell';
 import { speak, useLang } from '../lib/i18n';
-import { contact, loadWallet, resetWallet, type Wallet as W } from '../lib/store';
+import { contact, getStoredWallet, loadWallet, resetWallet, type Wallet as W, type WalletResetResult } from '../lib/store';
 import * as ops from '../lib/ops';
+import { clearDetour, loadDetour, safeReturn } from '../lib/seva';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
 import { Scan } from './Shop';
+import { ReceiptCard } from '../ui/ReceiptCard';
 
 const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
   kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
@@ -27,15 +29,80 @@ export function WalletPage() {
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<ops.LoadedRequest | null>(null);
   const [offline, setOffline] = useState<ops.OfflineLoaded | null>(null);
+  const [opening, setOpening] = useState(true);
+  const [resetting, setResetting] = useState(false);
+  const [resetResult, setResetResult] = useState<WalletResetResult | null>(null);
+  const resetGate = useRef(false);
+  const walletGeneration = useRef(0);
+  const currentProfile = useRef(profile);
+  currentProfile.current = profile;
   const [params, setParams] = useSearchParams();
-  const refresh = useCallback(async () => setW({ ...(await loadWallet(profile, p.name)) }), [profile, p.name]);
+  // A Seva plan sent the resident here to get a card; remember where to go back (same-app path only).
+  const [returnTo, setReturnTo] = useState(() => {
+    const key = `pratinidhi.return.${profile}`;
+    const v = safeReturn(params.get('return'));
+    if (v) sessionStorage.setItem(key, v);
+    return v ?? safeReturn(sessionStorage.getItem(key));
+  });
+  // Ordinary refreshes only read. A late refresh must never create keys after a reset.
+  const refresh = useCallback(async () => {
+    if (resetGate.current) return;
+    const generation = walletGeneration.current;
+    const stored = await getStoredWallet(profile);
+    if (!resetGate.current && currentProfile.current === profile && walletGeneration.current === generation) setW(stored ? { ...stored } : null);
+  }, [profile]);
+
+  const openWallet = useCallback(async () => {
+    const generation = ++walletGeneration.current;
+    resetGate.current = false;
+    setOpening(true); setError('');
+    try {
+      const loaded = await loadWallet(profile, p.name);
+      if (!resetGate.current && currentProfile.current === profile && walletGeneration.current === generation) {
+        setW({ ...loaded }); setResetResult(null);
+      }
+    } catch (e) {
+      if (currentProfile.current === profile && walletGeneration.current === generation) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (currentProfile.current === profile && walletGeneration.current === generation) setOpening(false);
+    }
+  }, [profile, p.name]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
+    if (resetGate.current) return;
+    const generation = walletGeneration.current;
     setBusy(label); setError('');
-    try { await fn(); await refresh(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(''); }
+    try { await fn(); await refresh(); }
+    catch (e) { if (currentProfile.current === profile && walletGeneration.current === generation) setError(e instanceof Error ? e.message : String(e)); }
+    finally { if (currentProfile.current === profile && walletGeneration.current === generation) setBusy(''); }
   };
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    setW(null); setPending(null); setOffline(null); setBusy(''); setNotice(''); setResetting(false); setResetResult(null);
+    void openWallet();
+    return () => { ++walletGeneration.current; };
+  }, [openWallet]);
+
+  const reset = async () => {
+    if (!w || busy || opening || resetting || resetGate.current) return;
+    if (!confirm(t('Delete this wallet, its keys, cards and local receipts from this device? Service activity will also be cleared where possible. This does not cancel a service or withdraw consent.', 'इस उपकरण से यह वॉलेट, कुंजियाँ, कार्ड और स्थानीय रसीदें मिटाएँ? सेवा गतिविधि भी जहाँ संभव हो हटेगी। इससे कोई सेवा रद्द नहीं होगी या सहमति वापस नहीं होगी।'))) return;
+    const generation = ++walletGeneration.current;
+    resetGate.current = true;
+    setResetting(true); setError(''); setPending(null); setOffline(null);
+    try {
+      const result = await resetWallet(profile);
+      if (currentProfile.current === profile && walletGeneration.current === generation) {
+        setW(null); setReturnTo(null); setNotice(''); setTab('home'); setResetResult(result);
+      }
+    } catch (e) {
+      if (currentProfile.current === profile && walletGeneration.current === generation) {
+        resetGate.current = false;
+        setError(`${t('Wallet deletion was not confirmed. Reset is incomplete; no replacement wallet was created. You can retry.', 'वॉलेट हटने की पुष्टि नहीं हुई। रीसेट अधूरा है; नया वॉलेट नहीं बनाया गया। आप फिर कोशिश कर सकते हैं।')} ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } finally {
+      if (currentProfile.current === profile && walletGeneration.current === generation) setResetting(false);
+    }
+  };
   // Every time the principal opens her wallet she checks in: incapacity mandates keep sleeping.
   useEffect(() => { if (w && w.credentials.length) ops.heartbeat(w); }, [w?.did, w?.credentials.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // A second letter link differs only in its #fragment: same-document navigation, so listen for it.
@@ -43,7 +110,7 @@ export function WalletPage() {
   useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f); }, []);
   // Incoming verification request (?request_uri=) or permission letter (#drop=…&k=…)
   useEffect(() => {
-    if (!w) return;
+    if (!w || resetGate.current) return;
     const uri = params.get('request_uri');
     if (uri) { setParams({}, { replace: true }); run(t('Reading request…', 'अनुरोध पढ़ रहे हैं…'), async () => setPending(await ops.loadRequest(w, uri))); }
     const h = new URLSearchParams(location.hash.slice(1));
@@ -57,15 +124,51 @@ export function WalletPage() {
     }
   }, [w?.profile, hash, params.get('request_uri')]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!w) return <Shell title="…">{null}</Shell>;
+  const walletTitle = t(`${p.name}'s wallet`, `${p.hi} का वॉलेट`);
+  if (resetting) return <Shell title={walletTitle}><p className="card border-violet bg-violet-soft" role="status" data-testid="wallet-reset-progress">{t('Removing this wallet from the device…', 'इस उपकरण से वॉलेट हटाया जा रहा है…')}</p></Shell>;
+  if (resetResult) return <Shell title={walletTitle}>
+    <section className={`card ${resetResult.cleanupIssues.length ? 'border-haldi bg-haldi-soft' : 'border-teal bg-teal-soft'}`} role="status" data-testid="wallet-reset-result" data-state={resetResult.cleanupIssues.length ? 'partial' : 'complete'}>
+      <h2 className="text-xl font-bold">{t('Wallet removed from this device', 'इस उपकरण से वॉलेट हटा दिया गया')}</h2>
+      <p className="mt-2">{t('Its keys, cards, permission letters and local receipts were deleted. No replacement wallet has been created.', 'इसकी कुंजियाँ, कार्ड, अनुमति पत्र और स्थानीय रसीदें मिटा दी गई हैं। नया वॉलेट नहीं बनाया गया है।')}</p>
+      {resetResult.cleanupIssues.length > 0 ? <div className="mt-3" data-testid="wallet-reset-cleanup-warning">
+        <h3 className="font-semibold">{t('Some local cleanup is incomplete', 'कुछ स्थानीय सफ़ाई अधूरी है')}</h3>
+        <ul className="mt-2 list-disc space-y-1 pl-5">
+          {resetResult.cleanupIssues.some((issue) => issue.area === 'activity') && <li>{t('Saved service activity could not be cleared. It may still appear in My services on this device.', 'सहेजी गई सेवा गतिविधि नहीं हट सकी। यह इस उपकरण की मेरी सेवाएँ में अब भी दिख सकती है।')}</li>}
+          {resetResult.cleanupIssues.some((issue) => issue.area === 'contact') && <li>{t('The public contact card could not be removed from browser storage.', 'ब्राउज़र स्टोरेज से सार्वजनिक संपर्क कार्ड नहीं हट सका।')}</li>}
+          {resetResult.cleanupIssues.some((issue) => issue.area === 'navigation') && <li>{t('Some saved navigation or inbox hints could not be cleared from browser storage.', 'ब्राउज़र स्टोरेज से कुछ सहेजे गए नेविगेशन या इनबॉक्स संकेत नहीं हट सके।')}</li>}
+        </ul>
+        <details className="mt-3 text-sm"><summary className="cursor-pointer">{t('Cleanup details', 'सफ़ाई का विवरण')}</summary><ul className="mt-1 list-disc break-words pl-5">{resetResult.cleanupIssues.map((issue, index) => <li key={index}>{issue.message}</li>)}</ul></details>
+      </div> : <p className="mt-2">{t('This resident’s saved service activity and browser hints were also cleared.', 'इस निवासी की सहेजी गई सेवा गतिविधि और ब्राउज़र संकेत भी हटा दिए गए।')}</p>}
+      <p className="mt-3 text-sm">{t('This device cleanup does not cancel a service or withdraw consent already given.', 'उपकरण की इस सफ़ाई से कोई सेवा रद्द नहीं होती या पहले दी गई सहमति वापस नहीं होती।')}</p>
+    </section>
+    {error && <p className="card mt-4 border-sindoor bg-sindoor-soft text-sindoor" role="alert" data-testid="wallet-error">{error}</p>}
+    {opening && <p role="status" className="mt-4">{t('Opening a new demo wallet…', 'नया डेमो वॉलेट खुल रहा है…')}</p>}
+    <div className="mt-5 flex flex-wrap gap-2">
+      <button className="btn-primary" disabled={opening} onClick={() => void openWallet()}>{t('Set up a new demo wallet', 'नया डेमो वॉलेट बनाएँ')}</button>
+      <Link className="btn-ghost" to={`/activity?profile=${encodeURIComponent(profile)}`}>{t('My services', 'मेरी सेवाएँ')}</Link>
+      <Link className="btn-ghost" to="/">{t('Back to home', 'मुख्य पृष्ठ पर लौटें')}</Link>
+    </div>
+  </Shell>;
+  if (!w) return <Shell title={walletTitle}>
+    {opening && <p role="status" className="card">{t('Opening wallet…', 'वॉलेट खुल रहा है…')}</p>}
+    {error && <p role="alert" className="card border-sindoor bg-sindoor-soft text-sindoor" data-testid="wallet-error">{error}</p>}
+    {!opening && <div className="card mt-4"><p>{t('No wallet is open on this device.', 'इस उपकरण पर कोई वॉलेट खुला नहीं है।')}</p><button className="btn-primary mt-3" onClick={() => void openWallet()}>{t('Open demo wallet', 'डेमो वॉलेट खोलें')}</button></div>}
+  </Shell>;
   const aadhaar = w.credentials.find((c) => c.vct === C.VCT.AADHAAR);
   const pmjay = w.credentials.find((c) => c.vct === C.VCT.PMJAY);
 
   return (
     <Shell title={t(`${p.name}'s wallet`, `${p.hi} का वॉलेट`)} subtitle={t('Your Aadhaar, your consent, your permission letters.', 'आपका आधार, आपकी सहमति, आपके अनुमति पत्र।')}>
       {busy && <p role="status" className="card mb-4 border-violet bg-violet-soft">{busy}</p>}
-      {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor">{error}</p>}
+      {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor" data-testid="wallet-error">{error}</p>}
       {notice && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{notice}</p>}
+      {returnTo && <div className="card mb-4 border-violet bg-violet-soft" data-testid="wallet-return">
+        <p className="font-semibold">{aadhaar ? t('Your Aadhaar card is in this wallet. You can go back to your service plan.', 'आपका आधार कार्ड इस वॉलेट में है। आप अपनी सेवा योजना पर लौट सकते हैं।') : t('You came here from a service plan to get your Aadhaar card.', 'आप आधार कार्ड लेने के लिए सेवा योजना से यहाँ आए हैं।')}</p>
+        <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+          <Link className={aadhaar ? 'btn-primary' : 'btn-ghost'} to={returnTo} onClick={() => sessionStorage.removeItem(`pratinidhi.return.${profile}`)}>{t('Back to the service plan', 'सेवा योजना पर लौटें')}</Link>
+          <button className="btn-ghost" onClick={() => { sessionStorage.removeItem(`pratinidhi.return.${profile}`); setReturnTo(null); }}>{t('Stay in the wallet', 'वॉलेट में रहें')}</button>
+        </div>
+      </div>}
       {pending && <ConsentSheet w={w} r={pending} onClose={() => setPending(null)} run={run} onUpgrade={() => run(t('Face authentication…', 'चेहरा प्रमाणीकरण…'), async () => {
         await ops.getAadhaar(w, p.resident);
         setPending(await ops.loadRequest(w, `${new URL(pending.request.response_uri).origin}/api/ovse/requests/${pending.rid}/object`));
@@ -109,7 +212,7 @@ export function WalletPage() {
       )}
       {tab === 'permissions' && <Permissions w={w} profile={profile} run={run} busy={!!busy} />}
       {tab === 'history' && <History w={w} />}
-      <button className="mt-8 text-sm text-[#6b6780] underline" onClick={async () => { if (confirm(t('Delete this wallet and its keys?', 'यह वॉलेट और कुंजियाँ मिटाएँ?'))) { await resetWallet(profile); location.reload(); } }}>
+      <button className="mt-8 text-sm text-[#6b6780] underline disabled:opacity-50" disabled={!!busy || opening || resetting} onClick={() => void reset()}>
         {t('Reset this demo wallet', 'यह डेमो वॉलेट रीसेट करें')}
       </button>
       <p className="mt-2 text-sm text-[#6b6780]">{t('Wallet ID', 'वॉलेट आईडी')}: <Hash v={w.did} n={28} /> · {lang === 'hi' ? 'कुंजी इस ब्राउज़र से निर्यात नहीं हो सकती' : 'private key is non-extractable'}</p>
@@ -182,10 +285,17 @@ function PasteRequest({ onLoad }: { onLoad: (uri: string) => void }) {
 
 const CAT: Record<string, [string, string]> = { 'hospital.pmjay': ['Ayushman-empanelled hospitals', 'आयुष्मान से जुड़े अस्पताल'], hospital: ['hospitals', 'अस्पताल'], bank: ['banks', 'बैंक'] };
 const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor', '✕'] } as const;
+const RECEIPT_CHECK_UNAVAILABLE = new Set(['receipt.trust_unavailable', 'receipt.issuer_unknown', 'receipt.registry_invalid', 'receipt.key_invalid']);
 
 function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void>; onUpgrade?: () => void }) {
   const { t, lang } = useLang();
-  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult } | null>(null);
+  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult; journey_ref?: string; receipt_warning?: string; storage_warning?: string } | null>(null);
+  const [cardAdded, setCardAdded] = useState(false);
+  const nav = useNavigate();
+  const service = r.request.purpose.service;
+  // A detour the resident chose on the Seva page, for this same person, that this request completes.
+  const detour = loadDetour();
+  const detourOrigin = service && detour && detour.profile === w.profile && detour.detourServiceId === service.id ? detour.originServiceId : null;
   const a = r.assessment;
   const [tone, icon] = TONE[a.verdict];
   const name = (lang === 'hi' ? r.registration?.name_hi : r.registration?.name) ?? r.request.client_metadata?.client_name ?? r.request.client_id;
@@ -225,6 +335,7 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
           <p>{t('This signed request names the service policy. Your wallet approval applies to this request only.', 'इस हस्ताक्षरित अनुरोध में सेवा नीति दर्ज है। आपके वॉलेट की स्वीकृति केवल इसी अनुरोध के लिए है।')}</p>
           <p className="mt-1 break-all">{r.request.purpose.service.id} · {r.request.purpose.service.policy_version}</p>
           <details className="mt-1"><summary className="cursor-pointer">{t('Policy fingerprint', 'नीति फ़िंगरप्रिंट')}</summary><code className="break-all text-xs">{r.request.purpose.service.policy_digest}</code></details>
+          <p className="mt-2 rounded-lg bg-white p-2" data-testid="consent-principal">{t(`Approving for: ${w.name}, yourself, in your own wallet. No helper or agent is involved in this request.`, `किसके लिए स्वीकृति: ${w.name}, स्वयं, अपने वॉलेट में। इस अनुरोध में कोई सहायक या एजेंट शामिल नहीं है।`)}</p>
         </div>}
         {ob && <p className="mt-3 rounded-xl bg-violet-soft p-3" data-testid="on-behalf">{t(`You are acting for ${ob.bundle.principalName} under "${ob.mandate.label}".`, `आप ${ob.bundle.principalName} की ओर से "${ob.mandate.label}" के तहत काम कर रहे हैं।`)}</p>}
         {pairwise && <p className="mt-3 rounded-xl bg-teal-soft p-3 text-sm text-teal">{t('Private copy: this verifier gets its own copy of your card, with a different key and ID. It cannot be matched with what other offices saw.', 'निजी प्रति: इस संस्था को आपके कार्ड की अलग प्रति मिलती है — अलग कुंजी और आईडी। इसे दूसरे कार्यालयों से मिलाया नहीं जा सकता।')}</p>}
@@ -256,11 +367,31 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
           </div>
         )}
         {done && (
-          <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
-            {done.status === 'verified' ? t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।') : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
-            {done.offer ? t(' Your Ayushman card has been issued.', ' आपका आयुष्मान कार्ड जारी हो गया।') : ''}
+          <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? done.storage_warning || done.receipt_warning ? 'bg-haldi-soft text-ink' : 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
+            {done.status === 'verified' ? done.storage_warning
+              ? t('Shared and verified. Some evidence could not be saved on this device. Do not resend this request.', 'साझा और सत्यापित। कुछ प्रमाण इस उपकरण पर सहेजे नहीं जा सके। यह अनुरोध दोबारा न भेजें।')
+              : done.receipt_warning ? RECEIPT_CHECK_UNAVAILABLE.has(done.receipt_warning)
+                ? t('Shared and verified. The returned receipt is saved but its signature could not be checked. Recheck it in History when trusted verifier keys are available. Do not resend this request.', 'साझा और सत्यापित। मिली रसीद सहेजी गई है, लेकिन उसके हस्ताक्षर नहीं जाँचे जा सके। विश्वसनीय सत्यापक कुंजियाँ उपलब्ध होने पर इतिहास में फिर जाँचें। यह अनुरोध दोबारा न भेजें।')
+                : done.receipt_warning === 'receipt.missing'
+                  ? t('Shared and verified. The verifier returned no receipt. Do not resend this request.', 'साझा और सत्यापित। सत्यापक ने कोई रसीद नहीं दी। यह अनुरोध दोबारा न भेजें।')
+                  : done.receipt_warning === 'receipt.malformed'
+                    ? t('Shared and verified. The returned receipt was malformed and could not be saved as evidence. Do not resend this request.', 'साझा और सत्यापित। मिली रसीद का प्रारूप गलत था और उसे प्रमाण के रूप में नहीं सहेजा जा सका। यह अनुरोध दोबारा न भेजें।')
+                    : t('Shared and verified, but the returned receipt did not pass verification. Any saved copy is untrusted. Do not resend this request.', 'साझा और सत्यापित, लेकिन मिली रसीद की जाँच सफल नहीं हुई। सहेजी गई प्रति विश्वसनीय नहीं है। यह अनुरोध दोबारा न भेजें।')
+                : t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।')
+              : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
           </p>
         )}
+        {done?.status === 'verified' && service && <p className="mt-2 rounded-xl bg-haldi-soft p-3 text-sm" data-testid="share-not-completed">{t('Verified is not the same as done: the service has not confirmed anything yet. Follow the status in Seva.', 'सत्यापित होना पूरा होना नहीं है: सेवा ने अभी कुछ पुष्टि नहीं की। सेवा में स्थिति देखें।')}</p>}
+        {done?.offer && !cardAdded && <div className="mt-3 rounded-xl border-2 border-teal p-3" data-testid="offer-choice">
+          <p className="font-semibold">{t('The NHA desk (simulated) offers you an Ayushman card. Add it to this wallet?', 'एनएचए डेस्क (सिम्युलेटेड) आपको आयुष्मान कार्ड दे रहा है। इसे इस वॉलेट में जोड़ें?')}</p>
+          <p className="mt-1 text-sm">{t('It is added only if you choose. You can skip it; the offer expires after 15 minutes.', 'यह केवल आपके चुनने पर जुड़ेगा। आप छोड़ सकते हैं; प्रस्ताव 15 मिनट में समाप्त होता है।')}</p>
+          <button className="btn-primary mt-2 w-full" onClick={() => run(t('Adding card…', 'कार्ड जोड़ रहे हैं…'), async () => { await ops.acceptOffer(w, done.offer!); setCardAdded(true); })}>{t('Add Ayushman card', 'आयुष्मान कार्ड जोड़ें')}</button>
+        </div>}
+        {cardAdded && <p className="mt-3 rounded-xl bg-teal-soft p-3 font-semibold text-teal" role="status">{t('Your Ayushman card has been issued and added.', 'आपका आयुष्मान कार्ड जारी होकर जुड़ गया।')}</p>}
+        {done?.status === 'verified' && service && <div className="mt-3 flex flex-col gap-2">
+          {detourOrigin && <button className={cardAdded ? 'btn-primary' : 'btn-ghost'} data-testid="return-to-origin" onClick={() => { nav(`/services?profile=${w.profile}&service=${encodeURIComponent(detourOrigin)}`); onClose(); }}>{t('Return to the service you started', 'जिस सेवा से शुरू किया था उस पर लौटें')} →</button>}
+          <button className="btn-ghost" data-testid="see-journey" onClick={() => { if (detourOrigin && !cardAdded) clearDetour(); nav(`/services?profile=${w.profile}&service=${encodeURIComponent(service.id)}&journey=${encodeURIComponent(done.journey_ref ?? r.rid)}`); onClose(); }}>{t('See evidence and service status', 'प्रमाण और सेवा स्थिति देखें')} →</button>
+        </div>}
         <div className="mt-5 flex gap-2">
           <button className="btn-ghost" onClick={() => speak([headline, ...reasons].join(' '), lang)} aria-label={t('Read aloud', 'सुनें')}>🔊 {t('Listen', 'सुनें')}</button>
           {a.canShare && !done && <button className="btn-primary flex-1" disabled={!cosignReady || !presenceReady}
@@ -486,20 +617,17 @@ function Permissions({ w, profile, run, busy }: { w: W; profile: string; run: (l
 }
 
 function History({ w }: { w: W }) {
-  const { t, lang } = useLang();
+  const { t } = useLang();
   const [ok, setOk] = useState<null | boolean>(null);
   useEffect(() => { C.verifyLedger(w.ledger).then((r) => setOk(r.ok)); }, [w.ledger]);
   return (
     <div className="space-y-4">
       <p className={`chip ${ok ? 'bg-teal-soft text-teal' : 'bg-haldi-soft'}`}>{ok ? t('History is intact (hash-chained, tamper-evident)', 'इतिहास सुरक्षित है (हैश-श्रृंखला)') : '…'}</p>
+      <Link className="btn-ghost inline-flex" to={`/activity?profile=${encodeURIComponent(w.profile)}`}>{t('My services', 'मेरी सेवाएँ')} →</Link>
       {w.receipts.length > 0 && (
         <section className="card">
           <h2 className="text-lg font-bold">{t('Consent receipts (signed by the verifier)', 'सहमति रसीदें (सत्यापनकर्ता द्वारा हस्ताक्षरित)')}</h2>
-          <ul className="mt-2 space-y-2">{w.receipts.map((r) => { const p = C.peekReceipt(r); return (
-            <li key={p.jti} className="rounded-xl border border-line p-3">
-              <b>{p.verifier_name}</b> · {lang === 'hi' ? p.purpose.text_hi : p.purpose.text_en}
-              <span className="block text-sm">{t('Received', 'प्राप्त')}: {p.data.map((d) => d.claims.map((c) => C.claimLabel(d.vct, c, lang)).join(', ')).join(' + ')} · {t('kept for', 'रखा जाएगा')} {p.retention.days} {t('days', 'दिन')} · {t('grievance', 'शिकायत')}: {p.grievance}</span>
-            </li>); })}</ul>
+          <ul className="mt-2 space-y-2">{w.receipts.map((r, index) => <ReceiptCard key={index} token={r} expectedByHash={w.receiptExpectations} />)}</ul>
         </section>
       )}
       <ol className="card space-y-2">
@@ -600,8 +728,10 @@ function SecureQrImport({ w, resident, run, busy }: { w: W; resident: string; ru
   const [hint, setHint] = useState('');
   const [d, setD] = useState<C.SecureQrVerified | null>(null);
   const [err, setErr] = useState('');
+  const [otp, setOtp] = useState<ops.SecureQrChallenge | null>(null);
+  const [code, setCode] = useState('');
   const check = async (text: string) => {
-    setQr(text); setD(null); setErr('');
+    setQr(text); setD(null); setErr(''); setOtp(null); setCode('');
     try { setD(await ops.previewSecureQr(text)); } catch (e) { setErr(`${(e as C.ProtocolError).code ?? 'error'}: ${(e as Error).message}`); }
   };
   const fromImage = async (f: File) => {
@@ -642,13 +772,30 @@ function SecureQrImport({ w, resident, run, busy }: { w: W; resident: string; ru
               {d.generatedAt && <div className="text-xs text-[#6b6780]">{t('QR generated', 'QR बना')} {d.generatedAt.slice(0, 10)}</div>}
             </dl>
           </div>
-          <label className="mt-3 block text-sm font-semibold">{t('Mobile number registered with this Aadhaar', 'इस आधार से जुड़ा मोबाइल नंबर')}
-            <input inputMode="numeric" className="mt-1 w-full rounded-lg border p-2" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder={hint ? `${t('demo', 'डेमो')}: ${hint}` : '98xxxxxxxx'} />
-          </label>
-          <p className="text-xs text-[#6b6780]">{t('A photocopy of someone’s card is not enough: the issuer checks this against the hash inside the QR. 5 wrong tries lock the QR.', 'किसी के कार्ड की फ़ोटोकॉपी काफ़ी नहीं: जारीकर्ता इसे QR के अंदर के हैश से मिलाता है। 5 गलत प्रयास पर QR लॉक।')}</p>
-          <button className="btn-primary mt-2 w-full" disabled={busy || mobile.replace(/\D/g, '').length < 10} onClick={() => run(t('Creating your Aadhaar VC…', 'आपका आधार VC बन रहा है…'), () => ops.importSecureQr(w, qr, mobile))}>
-            {t('Create my Aadhaar VC', 'मेरा आधार VC बनाएँ')}
-          </button>
+          {!otp ? (<>
+            <label className="mt-3 block text-sm font-semibold">{t('Mobile number registered with this Aadhaar', 'इस आधार से जुड़ा मोबाइल नंबर')}
+              <input inputMode="numeric" className="mt-1 w-full rounded-lg border p-2" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder={hint ? `${t('demo', 'डेमो')}: ${hint}` : '98xxxxxxxx'} />
+            </label>
+            <p className="text-xs text-[#6b6780]">{t('A photocopy of someone’s card is not enough: the issuer checks this number against the hash inside the QR, then sends a one-time code to it. 5 wrong numbers lock the QR.', 'किसी के कार्ड की फ़ोटोकॉपी काफ़ी नहीं: जारीकर्ता यह नंबर QR के अंदर के हैश से मिलाता है, फिर उस पर एक बार का कोड भेजता है। 5 गलत नंबर पर QR लॉक।')}</p>
+            <button className="btn-primary mt-2 w-full" disabled={busy || mobile.replace(/\D/g, '').length < 10} onClick={() => run(t('Sending a code to your mobile…', 'आपके मोबाइल पर कोड भेजा जा रहा है…'), async () => { setOtp(await ops.requestSecureQrOtp(qr, mobile)); })}>
+              {t('Send code to my mobile', 'मेरे मोबाइल पर कोड भेजें')}
+            </button>
+          </>) : (<>
+            <p className="mt-3 text-sm font-semibold" data-testid="otp-sent">{t('Code sent to', 'कोड भेजा गया')} {otp.sent_to} · {t('valid for', 'मान्य')} {Math.round(otp.expires_in / 60)} {t('min', 'मिनट')}</p>
+            {otp.simulated_sms && (
+              <div className="mt-2 rounded-lg border border-dashed border-[#c9c3dc] bg-white p-2 text-xs" data-testid="simulated-sms">
+                <p className="font-semibold">📱 {t('Demo SMS (no SMS gateway configured)', 'डेमो SMS (कोई SMS गेटवे नहीं)')}</p>
+                <p>{otp.simulated_sms.text}</p>
+              </div>
+            )}
+            <label className="mt-2 block text-sm font-semibold">{t('6-digit code', '6 अंकों का कोड')}
+              <input inputMode="numeric" autoComplete="one-time-code" maxLength={6} className="mt-1 w-full rounded-lg border p-2 tracking-widest" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
+            </label>
+            <button className="btn-primary mt-2 w-full" disabled={busy || code.length !== 6} onClick={() => run(t('Creating your Aadhaar VC…', 'आपका आधार VC बन रहा है…'), () => ops.completeSecureQr(w, otp.challenge, code))}>
+              {t('Verify code and create my Aadhaar VC', 'कोड जाँचें और मेरा आधार VC बनाएँ')}
+            </button>
+            <button type="button" className="btn-ghost mt-1 w-full text-sm" onClick={() => { setOtp(null); setCode(''); }}>{t('Change number', 'नंबर बदलें')}</button>
+          </>)}
         </div>
       )}
     </section>

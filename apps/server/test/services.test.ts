@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const BASE = 'http://t.local';
+const BASE = 'http://localhost'; // only allowed hosts are answered (Host-injection protection)
 const PRE = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
 const NOW = new Date('2026-12-10T10:00:00Z');
 
@@ -116,7 +116,8 @@ describe('service navigator: reviewed policy → signed request → verified rec
 
   it('rejects a lower-assurance bank credential without issuing a success receipt', async () => {
     const sample = (await call('/api/demo/secure-qr/kamla')).json;
-    const offer = (await call('/api/issuers/uidai/secure-qr/offer', { qr: sample.qr, mobile: sample.mobile })).json;
+    const otp = (await call('/api/issuers/uidai/secure-qr/otp', { qr: sample.qr, mobile: sample.mobile })).json;
+    const offer = (await call('/api/issuers/uidai/secure-qr/offer', { challenge: otp.challenge, code: otp.simulated_sms.code })).json;
     const credential = await redeem(offer.grants[PRE]['pre-authorized_code']);
     const session = await start('bank-passbook');
     const response = (await present(session, { [C.VCT.AADHAAR]: credential })).json;

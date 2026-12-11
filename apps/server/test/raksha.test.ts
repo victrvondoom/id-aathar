@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const B = 'http://t.local';
+const B = 'http://localhost';
 const DAY = 86400_000;
 
 describe('Raksha end-to-end', async () => {
@@ -43,7 +43,7 @@ describe('Raksha end-to-end', async () => {
   const asDelegate = async (s: Awaited<ReturnType<typeof session>>, m: { jwt: string }, extra: { approvals?: string[]; presence?: string } = {}) => {
     const sd = await C.selectDisclosures(aadhaar, s.claims);
     const vp = await C.buildVpToken({ request: s.request, key: ravi.privateKey, now: clock, chain: [m.jwt], selections: [{ queryId: 'aadhaar', sdJwt: sd, claims: s.claims }], ...extra });
-    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp })).json;
+    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp, state: s.request.state })).json;
   };
   const inbox = async (k: C.SigningKey) => (await call(`/api/inbox?auth=${encodeURIComponent(await auth(k, 'pratinidhi:inbox'))}`)).json as Array<{ kind: string; data: any }>;
 
@@ -64,6 +64,9 @@ describe('Raksha end-to-end', async () => {
     expect(note.data.verifier).toContain('Aravali');
     const approval = await C.createApproval({ key: meena.privateKey, jwk: meena.publicJwk, mandate: note.data.mandate, clientId: note.data.client_id, nonce: note.data.nonce, purpose: note.data.purpose.code, now: clock });
     // Kamla is not a co-signer: her approval is refused at the ask
+    // An approval made for another request (or letter, or verifier) is refused, not stored as if it were consent.
+    const misbound = await C.createApproval({ key: meena.privateKey, jwk: meena.publicJwk, mandate: note.data.mandate, clientId: note.data.client_id, nonce: 'some-other-request', purpose: note.data.purpose.code, now: clock });
+    expect((await call(`/api/asks/${ask.id}/answer`, { token: misbound })).json.error).toBe('ask.answer_mismatch');
     const kamlaApproval = await C.createApproval({ key: kamla.privateKey, jwk: kamla.publicJwk, mandate: note.data.mandate, clientId: note.data.client_id, nonce: note.data.nonce, purpose: note.data.purpose.code, now: clock });
     expect((await call(`/api/asks/${ask.id}/answer`, { token: kamlaApproval })).status).toBe(400);
     expect((await call(`/api/asks/${ask.id}/answer`, { token: approval })).json.answered).toBe(1);
@@ -125,7 +128,7 @@ describe('Raksha: incapacity switch', async () => {
     const s = (await call('/api/ovse/ovse:aravali-kisan-bank/requests', { purpose: 'banking.document_collection', claimSets: [['ResidentName', 'ResidentImage', 'MaskedUID']] })).json;
     const request = (C.peekJwt(await Promise.resolve(app.request(s.request_uri)).then((r) => r.text()), 'req').payload as unknown as C.RequestObject);
     const vp = await C.buildVpToken({ request, key: ravi.privateKey, now: clock, chain: [m.jwt], selections: [{ queryId: 'aadhaar', sdJwt: aadhaar, claims: ['ResidentName', 'ResidentImage', 'MaskedUID'] }] });
-    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp })).json;
+    return (await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp, state: request.state })).json;
   }
 
   it('stays dormant while Kamla checks in; activates after 30 silent days', async () => {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const B = 'http://t.local';
+const B = 'http://localhost';
 const DAY = 86400_000;
 
 describe('end-to-end: issue → delegate → agent books → revoke', async () => {
@@ -52,7 +52,7 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     const { a, request } = await present(s, [{ vct: C.VCT.AADHAAR, sdJwt: aadhaar }]);
     expect(a.canShare).toBe(true);
     const vp = await C.buildVpToken({ request, key: kamla.privateKey, now: new Date(), selections: a.plan.map((p) => ({ queryId: p.queryId, sdJwt: aadhaar, claims: p.claims })) });
-    const r = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } });
+    const r = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp, state: request.state } });
     expect(r.json.status).toBe('verified');
     expect(r.json.offer).toBeTruthy();
     pmjay = await issue(r.json.offer, C.SIM_ISSUERS.NHA);
@@ -60,11 +60,11 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
 
   it('junk posted to a public request_uri does not burn the session', async () => {
     const s = (await call('/api/ovse/ovse:nha-enrolment/requests', { body: { purpose: 'issuance.pmjay_enrolment', claimSets: [['ResidentName', 'AgeAbove75']] } })).json;
-    const junk = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: { aadhaar: ['garbage~'] } } });
-    expect(junk.json.status).toBe('rejected');
     const { a, request } = await present(s, [{ vct: C.VCT.AADHAAR, sdJwt: aadhaar }]);
+    const junk = await call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: { aadhaar: ['garbage~'] }, state: request.state } });
+    expect(junk.json.status).toBe('rejected');
     const vp = await C.buildVpToken({ request, key: kamla.privateKey, now: new Date(), selections: a.plan.map((p) => ({ queryId: p.queryId, sdJwt: aadhaar, claims: p.claims })) });
-    const [r1, r2] = await Promise.all([call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } }), call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp } })]);
+    const [r1, r2] = await Promise.all([call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp, state: request.state } }), call(`/api/ovse/requests/${s.id}/response`, { body: { vp_token: vp, state: request.state } })]);
     expect([r1.json.status, r2.json.error].sort()).toEqual(['session.used', 'verified']);
   });
 
@@ -121,6 +121,12 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     expect(receipt.purpose.service?.id).toBe('eye-appointment');
     expect(receipt.outcome?.policy_digest).toBe(await C.servicePolicyDigest(C.getServicePolicy('eye-appointment')));
     expect(t1.trace).toContainEqual(expect.objectContaining({ step: 'Plan minimum evidence', ok: true }));
+    // The agent reports the service adapter's answer; verification alone is not a completed booking.
+    expect(t1.trace).toContainEqual(expect.objectContaining({ step: 'Hand to service', detail: expect.stringMatching(/Simulated service desk reference SIM-EYE-.*: submitted\. Not complete/) }));
+    const journey = (await call(`/api/services/journeys/${t1.journey}`)).json;
+    expect(journey.consent.actor).toEqual({ kind: 'delegate', delegates: [{ name: 'Ravi Kumar', kind: 'human' }, { name: 'Sahayak AI', kind: 'ai_agent' }] });
+    expect(journey.journey).toMatchObject({ completed: false, simulated: true });
+    expect(journey.action).toMatchObject({ simulated: true, request_ref: t1.session });
 
     // Kamla's inbox got the receipt
     const auth = await C.createDidAuth({ key: kamla.privateKey, jwk: kamla.publicJwk, aud: 'pratinidhi:inbox', now: new Date() });

@@ -15,6 +15,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Dependency audit (fails on any known vulnerability)
+        run: npm audit --audit-level=low
       - run: npm run typecheck
       - run: npm test
       - name: API fuzz (deep)
@@ -55,9 +57,20 @@ jobs:
           done
           echo "::error::API test server did not become ready"
           exit 1
+      - name: Benchmark smoke (fails if any attack gets through or a benchmark throws)
+        run: npm run bench:quick
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test --trace off
+      - name: Save activity screenshots for review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-activity-screenshots
+          path: |
+            docs/screenshots/28-service-activity-desktop.png
+            docs/screenshots/29-service-activity-mobile.png
+          if-no-files-found: ignore
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

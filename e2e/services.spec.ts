@@ -7,8 +7,11 @@ test('service planning stays on-device and guides a missing-card journey in Engl
   const status = page.getByTestId('service-plan-status');
   await expect(status).toHaveAttribute('data-status', 'needs-credential');
   await expect(page.getByRole('button', { name: 'Review in wallet' })).toHaveCount(0);
-  await expect(page.getByTestId('service-next-steps')).toContainText('Get a demo Ayushman card');
-  await page.getByTestId('service-next-steps').getByRole('button').click();
+  // No Aadhaar card yet: that is explained first, with a way into the wallet and back.
+  await expect(page.getByTestId('service-missing-aadhaar')).toContainText('Aadhaar card is not in this wallet yet');
+  await expect(page.getByTestId('preview-badge')).toContainText('not verified');
+  await expect(page.getByTestId('preview-dimensions').locator('[data-dimension="planned"]')).toHaveAttribute('data-state', 'preview');
+  await page.getByTestId('service-ayushman-enrolment').click();
   await expect(page.getByTestId('service-ayushman-enrolment')).toHaveAttribute('aria-pressed', 'true');
   await expect(status).toHaveAttribute('data-status', 'needs-credential');
   await page.getByLabel('Whose wallet?').selectOption('meena');
@@ -85,7 +88,10 @@ test('a Secure QR card reaches the bank upgrade flow before identity evidence ca
   await page.getByRole('button', { name: /Sample QR/ }).click();
   await expect(page.getByTestId('secure-qr-preview')).toContainText('Meena Sharma');
   await page.getByLabel('Mobile number registered with this Aadhaar').fill('9000006402');
-  await page.getByRole('button', { name: 'Create my Aadhaar VC' }).click();
+  await page.getByRole('button', { name: 'Send code to my mobile' }).click();
+  const code = (await page.getByTestId('simulated-sms').innerText()).match(/\b(\d{6})\b/)![1]!;
+  await page.getByLabel('6-digit code').fill(code);
+  await page.getByRole('button', { name: 'Verify code and create my Aadhaar VC' }).click();
   await expect(page.getByTestId('vc-source')).toContainText('Secure QR');
   await page.goto('/services?profile=meena&service=bank-passbook');
   await expect(page.getByTestId('service-plan-status')).toHaveAttribute('data-status', 'needs-upgrade');

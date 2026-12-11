@@ -24,6 +24,8 @@ export function HomePage() {
         <h2 className="mt-1 text-xl font-bold">{t('Start with the task you need help with', 'उस काम से शुरू करें जिसमें मदद चाहिए')}</h2>
         <p className="mt-2 text-[#4b4760]">{t('Choose an appointment, bank passbook, pension certificate or ration collection. See the minimum fields, missing cards and identity checks before reviewing consent in your wallet. Planning stays on your device.', 'अपॉइंटमेंट, बैंक पासबुक, पेंशन प्रमाण पत्र या राशन चुनें। वॉलेट में सहमति देने से पहले न्यूनतम फ़ील्ड, आवश्यक कार्ड और पहचान जाँच देखें। योजना इसी उपकरण पर बनती है।')}</p>
         <Link to="/services" className="btn-primary mt-3">{t('Find a service', 'सेवा खोजें')}</Link>
+        <Link to="/activity" className="btn-ghost mt-3 ml-2">{t('My services', 'मेरी सेवाएँ')}</Link>
+        <p className="mt-2 text-sm text-[#6b6780]">{t('Return to requests saved on this device, check their progress and keep each attempt separate.', 'इस उपकरण पर सहेजे गए अनुरोधों पर लौटें, उनकी प्रगति देखें और हर प्रयास अलग रखें।')}</p>
       </section>
       <section className="grid gap-4 md:grid-cols-2">
         {steps.map(([to, who, en, hi], i) => (

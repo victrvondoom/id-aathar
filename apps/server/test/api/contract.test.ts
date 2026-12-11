@@ -20,7 +20,7 @@ describe('API contract', async () => {
     expect([...documented].filter((r) => !served.has(r)), 'contract entries for missing routes').toEqual([]);
   });
 
-  describe.each(CONTRACT)('$method $path', ({ method, sample, bare, error, type }) => {
+  describe.each(CONTRACT)('$method $path', ({ method, sample, bare, error, type, form }) => {
     it(`bare request → ${bare}${error ? ' ' + error : ''}`, async () => {
       const r = await send(method, sample, method === 'POST' ? { json: {} } : {});
       expect(r.status, r.text.slice(0, 200)).toBe(bare);
@@ -48,8 +48,8 @@ describe('API contract', async () => {
         expect(bare === 200 ? [200] : [400, 401, 404]).toContain(r.status);
         if (r.status === 400) expect(r.json.error).toBe('request.malformed_json');
       });
-      it('text/plain, form or multipart → 415 before any handler runs (CSRF)', async () => {
-        for (const ct of ['text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x']) {
+      it(`text/plain${form ? '' : ', form'} or multipart → 415 before any handler runs (CSRF)`, async () => {
+        for (const ct of ['text/plain', ...(form ? [] : ['application/x-www-form-urlencoded']), 'multipart/form-data; boundary=x']) {
           const r = await send('POST', sample, { body: '{}', headers: { 'content-type': ct } });
           expect(r.status, `${ct}: ${r.text}`).toBe(415);
           expect(r.json.error).toBe('request.content_type');
@@ -145,6 +145,56 @@ describe('API contract', async () => {
         const r = await beat(t);
         expect(r.status, `${JSON.stringify(t)} → ${r.text}`).toBe(401);
       }
+    });
+  });
+
+  describe('OID4VP 1.0 direct_post (form-encoded Authorization Response)', async () => {
+    const form = (fields: Record<string, string>, extra = '') => ({ body: new URLSearchParams(fields).toString() + extra, headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+    // A face-verified Aadhaar VC for Ravi, and a fresh bank request for each test.
+    const offer = await send('POST', '/api/issuers/uidai/offer', { json: { residentId: 'ravi', faceAuth: true } });
+    const tok = (await send('POST', '/api/issuers/token', { json: { code: offer.json.grants['urn:ietf:params:oauth:grant-type:pre-authorized_code']['pre-authorized_code'] } })).json;
+    const holder = await C.generateSigningKey(true);
+    const proof = await C.createIssuanceProof({ key: holder.privateKey, jwk: holder.publicJwk, issuer: tok.credential_issuer, nonce: tok.c_nonce, now: new Date() });
+    const vc = (await send('POST', '/api/issuers/credential', { json: { proofs: { jwt: [proof] } }, headers: { authorization: `Bearer ${tok.access_token}` } })).json.credentials[0].credential as string;
+    const claims = ['ResidentName', 'MaskedUID'];
+    const fresh = async () => {
+      const s = await send('POST', '/api/ovse/ovse:aravali-kisan-bank/requests', { json: { purpose: 'banking.document_collection', claimSets: [claims] } });
+      const request = C.peekJwt((await send('GET', `/api/ovse/requests/${s.json.id}/object`)).text, 'req').payload as unknown as C.RequestObject;
+      const vp = await C.buildVpToken({ request, key: holder.privateKey, now: new Date(), selections: [{ queryId: 'aadhaar', sdJwt: vc, claims }] });
+      return { rid: s.json.id as string, request, vp: JSON.stringify(vp) };
+    };
+    it('a standard wallet response (form-encoded, vp_token as a JSON string) verifies', async () => {
+      const { rid, request, vp } = await fresh();
+      const r = await send('POST', `/api/ovse/requests/${rid}/response`, form({ vp_token: vp, state: request.state, presentation_submission: '{}' }));
+      expect(r.status, r.text).toBe(200);
+      expect(r.json.status).toBe('verified');
+    });
+    it('a wrong state is refused without burning the request; the right one then verifies', async () => {
+      const { rid, request, vp } = await fresh();
+      const bad = await send('POST', `/api/ovse/requests/${rid}/response`, form({ vp_token: vp, state: 'not-' + request.state }));
+      expect(bad.status).toBe(400);
+      expect(bad.json.error).toBe('session.state_mismatch');
+      expect((await send('GET', `/api/ovse/requests/${rid}`)).json.status).toBe('pending');
+      expect((await send('POST', `/api/ovse/requests/${rid}/response`, form({ vp_token: vp, state: request.state }))).json.status).toBe('verified');
+    });
+    it('missing state, missing vp_token, broken vp_token JSON and repeated parameters → 400', async () => {
+      const { rid, request, vp } = await fresh();
+      const cases: Array<[ReturnType<typeof form>, string]> = [
+        [form({ vp_token: vp }), 'request.invalid'],
+        [form({ state: request.state }), 'request.invalid'],
+        [form({ vp_token: '{"aadhaar":', state: request.state }), 'request.malformed_json'],
+        [form({ vp_token: vp, state: request.state }, '&state=' + request.state), 'request.invalid'],
+      ];
+      for (const [init, code] of cases) {
+        const r = await send('POST', `/api/ovse/requests/${rid}/response`, init);
+        expect(r.status, r.text).toBe(400);
+        expect(r.json.error).toBe(code);
+      }
+      expect((await send('GET', `/api/ovse/requests/${rid}`)).json.status).toBe('pending');
+    });
+    it('form bodies stay refused (415) everywhere else', async () => {
+      const r = await send('POST', '/api/status/mandates', form({ jwt: 'x' }));
+      expect(r.status).toBe(415);
     });
   });
 

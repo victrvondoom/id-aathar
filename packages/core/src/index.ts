@@ -1,4 +1,5 @@
 export * from './errors';
+export * from './compress';
 export * from './encoding';
 export * from './keys';
 export * from './jwt';
@@ -10,6 +11,7 @@ export * from './verify';
 export * from './registry-types';
 export * from './kavach';
 export * from './receipt';
+export * from './receipt-inspection';
 export * from './ledger';
 export * from './merkle';
 export * from './transport';
@@ -20,3 +22,4 @@ export * from './offline';
 export * from './attacks';
 export * from './aadhaarqr';
 export * from './services';
+export * from './journey';
