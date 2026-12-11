@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as C from '@pratinidhi/core';
 import { Hash, Shell } from '../ui/Shell';
 import { speak, useLang } from '../lib/i18n';
-import { contact, loadWallet, resetWallet, type Wallet as W } from '../lib/store';
+import { contact, getStoredWallet, loadWallet, resetWallet, type Wallet as W, type WalletResetResult } from '../lib/store';
 import * as ops from '../lib/ops';
 import { clearDetour, loadDetour, safeReturn } from '../lib/seva';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
 import { Scan } from './Shop';
+import { ReceiptCard } from '../ui/ReceiptCard';
 
 const PROFILES: Record<string, { name: string; resident: string; hi: string }> = {
   kamla: { name: 'Kamla Devi', resident: 'kamla', hi: 'कमला देवी' },
@@ -28,6 +29,13 @@ export function WalletPage() {
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<ops.LoadedRequest | null>(null);
   const [offline, setOffline] = useState<ops.OfflineLoaded | null>(null);
+  const [opening, setOpening] = useState(true);
+  const [resetting, setResetting] = useState(false);
+  const [resetResult, setResetResult] = useState<WalletResetResult | null>(null);
+  const resetGate = useRef(false);
+  const walletGeneration = useRef(0);
+  const currentProfile = useRef(profile);
+  currentProfile.current = profile;
   const [params, setParams] = useSearchParams();
   // A Seva plan sent the resident here to get a card; remember where to go back (same-app path only).
   const [returnTo, setReturnTo] = useState(() => {
@@ -36,14 +44,65 @@ export function WalletPage() {
     if (v) sessionStorage.setItem(key, v);
     return v ?? safeReturn(sessionStorage.getItem(key));
   });
-  const refresh = useCallback(async () => setW({ ...(await loadWallet(profile, p.name)) }), [profile, p.name]);
+  // Ordinary refreshes only read. A late refresh must never create keys after a reset.
+  const refresh = useCallback(async () => {
+    if (resetGate.current) return;
+    const generation = walletGeneration.current;
+    const stored = await getStoredWallet(profile);
+    if (!resetGate.current && currentProfile.current === profile && walletGeneration.current === generation) setW(stored ? { ...stored } : null);
+  }, [profile]);
+
+  const openWallet = useCallback(async () => {
+    const generation = ++walletGeneration.current;
+    resetGate.current = false;
+    setOpening(true); setError('');
+    try {
+      const loaded = await loadWallet(profile, p.name);
+      if (!resetGate.current && currentProfile.current === profile && walletGeneration.current === generation) {
+        setW({ ...loaded }); setResetResult(null);
+      }
+    } catch (e) {
+      if (currentProfile.current === profile && walletGeneration.current === generation) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (currentProfile.current === profile && walletGeneration.current === generation) setOpening(false);
+    }
+  }, [profile, p.name]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
+    if (resetGate.current) return;
+    const generation = walletGeneration.current;
     setBusy(label); setError('');
-    try { await fn(); await refresh(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(''); }
+    try { await fn(); await refresh(); }
+    catch (e) { if (currentProfile.current === profile && walletGeneration.current === generation) setError(e instanceof Error ? e.message : String(e)); }
+    finally { if (currentProfile.current === profile && walletGeneration.current === generation) setBusy(''); }
   };
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    setW(null); setPending(null); setOffline(null); setBusy(''); setNotice(''); setResetting(false); setResetResult(null);
+    void openWallet();
+    return () => { ++walletGeneration.current; };
+  }, [openWallet]);
+
+  const reset = async () => {
+    if (!w || busy || opening || resetting || resetGate.current) return;
+    if (!confirm(t('Delete this wallet, its keys, cards and local receipts from this device? Service activity will also be cleared where possible. This does not cancel a service or withdraw consent.', 'इस उपकरण से यह वॉलेट, कुंजियाँ, कार्ड और स्थानीय रसीदें मिटाएँ? सेवा गतिविधि भी जहाँ संभव हो हटेगी। इससे कोई सेवा रद्द नहीं होगी या सहमति वापस नहीं होगी।'))) return;
+    const generation = ++walletGeneration.current;
+    resetGate.current = true;
+    setResetting(true); setError(''); setPending(null); setOffline(null);
+    try {
+      const result = await resetWallet(profile);
+      if (currentProfile.current === profile && walletGeneration.current === generation) {
+        setW(null); setReturnTo(null); setNotice(''); setTab('home'); setResetResult(result);
+      }
+    } catch (e) {
+      if (currentProfile.current === profile && walletGeneration.current === generation) {
+        resetGate.current = false;
+        setError(`${t('Wallet deletion was not confirmed. Reset is incomplete; no replacement wallet was created. You can retry.', 'वॉलेट हटने की पुष्टि नहीं हुई। रीसेट अधूरा है; नया वॉलेट नहीं बनाया गया। आप फिर कोशिश कर सकते हैं।')} ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } finally {
+      if (currentProfile.current === profile && walletGeneration.current === generation) setResetting(false);
+    }
+  };
   // Every time the principal opens her wallet she checks in: incapacity mandates keep sleeping.
   useEffect(() => { if (w && w.credentials.length) ops.heartbeat(w); }, [w?.did, w?.credentials.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // A second letter link differs only in its #fragment: same-document navigation, so listen for it.
@@ -51,7 +110,7 @@ export function WalletPage() {
   useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f); }, []);
   // Incoming verification request (?request_uri=) or permission letter (#drop=…&k=…)
   useEffect(() => {
-    if (!w) return;
+    if (!w || resetGate.current) return;
     const uri = params.get('request_uri');
     if (uri) { setParams({}, { replace: true }); run(t('Reading request…', 'अनुरोध पढ़ रहे हैं…'), async () => setPending(await ops.loadRequest(w, uri))); }
     const h = new URLSearchParams(location.hash.slice(1));
@@ -65,14 +124,43 @@ export function WalletPage() {
     }
   }, [w?.profile, hash, params.get('request_uri')]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!w) return <Shell title="…">{null}</Shell>;
+  const walletTitle = t(`${p.name}'s wallet`, `${p.hi} का वॉलेट`);
+  if (resetting) return <Shell title={walletTitle}><p className="card border-violet bg-violet-soft" role="status" data-testid="wallet-reset-progress">{t('Removing this wallet from the device…', 'इस उपकरण से वॉलेट हटाया जा रहा है…')}</p></Shell>;
+  if (resetResult) return <Shell title={walletTitle}>
+    <section className={`card ${resetResult.cleanupIssues.length ? 'border-haldi bg-haldi-soft' : 'border-teal bg-teal-soft'}`} role="status" data-testid="wallet-reset-result" data-state={resetResult.cleanupIssues.length ? 'partial' : 'complete'}>
+      <h2 className="text-xl font-bold">{t('Wallet removed from this device', 'इस उपकरण से वॉलेट हटा दिया गया')}</h2>
+      <p className="mt-2">{t('Its keys, cards, permission letters and local receipts were deleted. No replacement wallet has been created.', 'इसकी कुंजियाँ, कार्ड, अनुमति पत्र और स्थानीय रसीदें मिटा दी गई हैं। नया वॉलेट नहीं बनाया गया है।')}</p>
+      {resetResult.cleanupIssues.length > 0 ? <div className="mt-3" data-testid="wallet-reset-cleanup-warning">
+        <h3 className="font-semibold">{t('Some local cleanup is incomplete', 'कुछ स्थानीय सफ़ाई अधूरी है')}</h3>
+        <ul className="mt-2 list-disc space-y-1 pl-5">
+          {resetResult.cleanupIssues.some((issue) => issue.area === 'activity') && <li>{t('Saved service activity could not be cleared. It may still appear in My services on this device.', 'सहेजी गई सेवा गतिविधि नहीं हट सकी। यह इस उपकरण की मेरी सेवाएँ में अब भी दिख सकती है।')}</li>}
+          {resetResult.cleanupIssues.some((issue) => issue.area === 'contact') && <li>{t('The public contact card could not be removed from browser storage.', 'ब्राउज़र स्टोरेज से सार्वजनिक संपर्क कार्ड नहीं हट सका।')}</li>}
+          {resetResult.cleanupIssues.some((issue) => issue.area === 'navigation') && <li>{t('Some saved navigation or inbox hints could not be cleared from browser storage.', 'ब्राउज़र स्टोरेज से कुछ सहेजे गए नेविगेशन या इनबॉक्स संकेत नहीं हट सके।')}</li>}
+        </ul>
+        <details className="mt-3 text-sm"><summary className="cursor-pointer">{t('Cleanup details', 'सफ़ाई का विवरण')}</summary><ul className="mt-1 list-disc break-words pl-5">{resetResult.cleanupIssues.map((issue, index) => <li key={index}>{issue.message}</li>)}</ul></details>
+      </div> : <p className="mt-2">{t('This resident’s saved service activity and browser hints were also cleared.', 'इस निवासी की सहेजी गई सेवा गतिविधि और ब्राउज़र संकेत भी हटा दिए गए।')}</p>}
+      <p className="mt-3 text-sm">{t('This device cleanup does not cancel a service or withdraw consent already given.', 'उपकरण की इस सफ़ाई से कोई सेवा रद्द नहीं होती या पहले दी गई सहमति वापस नहीं होती।')}</p>
+    </section>
+    {error && <p className="card mt-4 border-sindoor bg-sindoor-soft text-sindoor" role="alert" data-testid="wallet-error">{error}</p>}
+    {opening && <p role="status" className="mt-4">{t('Opening a new demo wallet…', 'नया डेमो वॉलेट खुल रहा है…')}</p>}
+    <div className="mt-5 flex flex-wrap gap-2">
+      <button className="btn-primary" disabled={opening} onClick={() => void openWallet()}>{t('Set up a new demo wallet', 'नया डेमो वॉलेट बनाएँ')}</button>
+      <Link className="btn-ghost" to={`/activity?profile=${encodeURIComponent(profile)}`}>{t('My services', 'मेरी सेवाएँ')}</Link>
+      <Link className="btn-ghost" to="/">{t('Back to home', 'मुख्य पृष्ठ पर लौटें')}</Link>
+    </div>
+  </Shell>;
+  if (!w) return <Shell title={walletTitle}>
+    {opening && <p role="status" className="card">{t('Opening wallet…', 'वॉलेट खुल रहा है…')}</p>}
+    {error && <p role="alert" className="card border-sindoor bg-sindoor-soft text-sindoor" data-testid="wallet-error">{error}</p>}
+    {!opening && <div className="card mt-4"><p>{t('No wallet is open on this device.', 'इस उपकरण पर कोई वॉलेट खुला नहीं है।')}</p><button className="btn-primary mt-3" onClick={() => void openWallet()}>{t('Open demo wallet', 'डेमो वॉलेट खोलें')}</button></div>}
+  </Shell>;
   const aadhaar = w.credentials.find((c) => c.vct === C.VCT.AADHAAR);
   const pmjay = w.credentials.find((c) => c.vct === C.VCT.PMJAY);
 
   return (
     <Shell title={t(`${p.name}'s wallet`, `${p.hi} का वॉलेट`)} subtitle={t('Your Aadhaar, your consent, your permission letters.', 'आपका आधार, आपकी सहमति, आपके अनुमति पत्र।')}>
       {busy && <p role="status" className="card mb-4 border-violet bg-violet-soft">{busy}</p>}
-      {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor">{error}</p>}
+      {error && <p role="alert" className="card mb-4 border-sindoor bg-sindoor-soft text-sindoor" data-testid="wallet-error">{error}</p>}
       {notice && <p role="status" className="card mb-4 border-teal bg-teal-soft text-teal">{notice}</p>}
       {returnTo && <div className="card mb-4 border-violet bg-violet-soft" data-testid="wallet-return">
         <p className="font-semibold">{aadhaar ? t('Your Aadhaar card is in this wallet. You can go back to your service plan.', 'आपका आधार कार्ड इस वॉलेट में है। आप अपनी सेवा योजना पर लौट सकते हैं।') : t('You came here from a service plan to get your Aadhaar card.', 'आप आधार कार्ड लेने के लिए सेवा योजना से यहाँ आए हैं।')}</p>
@@ -124,7 +212,7 @@ export function WalletPage() {
       )}
       {tab === 'permissions' && <Permissions w={w} profile={profile} run={run} busy={!!busy} />}
       {tab === 'history' && <History w={w} />}
-      <button className="mt-8 text-sm text-[#6b6780] underline" onClick={async () => { if (confirm(t('Delete this wallet and its keys?', 'यह वॉलेट और कुंजियाँ मिटाएँ?'))) { await resetWallet(profile); location.reload(); } }}>
+      <button className="mt-8 text-sm text-[#6b6780] underline disabled:opacity-50" disabled={!!busy || opening || resetting} onClick={() => void reset()}>
         {t('Reset this demo wallet', 'यह डेमो वॉलेट रीसेट करें')}
       </button>
       <p className="mt-2 text-sm text-[#6b6780]">{t('Wallet ID', 'वॉलेट आईडी')}: <Hash v={w.did} n={28} /> · {lang === 'hi' ? 'कुंजी इस ब्राउज़र से निर्यात नहीं हो सकती' : 'private key is non-extractable'}</p>
@@ -197,10 +285,11 @@ function PasteRequest({ onLoad }: { onLoad: (uri: string) => void }) {
 
 const CAT: Record<string, [string, string]> = { 'hospital.pmjay': ['Ayushman-empanelled hospitals', 'आयुष्मान से जुड़े अस्पताल'], hospital: ['hospitals', 'अस्पताल'], bank: ['banks', 'बैंक'] };
 const TONE = { safe: ['teal', '✓'], caution: ['haldi', '!'], danger: ['sindoor', '✕'] } as const;
+const RECEIPT_CHECK_UNAVAILABLE = new Set(['receipt.trust_unavailable', 'receipt.issuer_unknown', 'receipt.registry_invalid', 'receipt.key_invalid']);
 
 function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRequest; onClose: () => void; run: (l: string, f: () => Promise<unknown>) => Promise<void>; onUpgrade?: () => void }) {
   const { t, lang } = useLang();
-  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult; journey_ref?: string } | null>(null);
+  const [done, setDone] = useState<{ status: string; offer?: string; result?: C.VerificationResult; journey_ref?: string; receipt_warning?: string; storage_warning?: string } | null>(null);
   const [cardAdded, setCardAdded] = useState(false);
   const nav = useNavigate();
   const service = r.request.purpose.service;
@@ -278,8 +367,18 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
           </div>
         )}
         {done && (
-          <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
-            {done.status === 'verified' ? t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।') : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
+          <p className={`mt-4 rounded-xl p-3 font-semibold ${done.status === 'verified' ? done.storage_warning || done.receipt_warning ? 'bg-haldi-soft text-ink' : 'bg-teal-soft text-teal' : 'bg-sindoor-soft text-sindoor'}`} role="status" data-testid="share-result">
+            {done.status === 'verified' ? done.storage_warning
+              ? t('Shared and verified. Some evidence could not be saved on this device. Do not resend this request.', 'साझा और सत्यापित। कुछ प्रमाण इस उपकरण पर सहेजे नहीं जा सके। यह अनुरोध दोबारा न भेजें।')
+              : done.receipt_warning ? RECEIPT_CHECK_UNAVAILABLE.has(done.receipt_warning)
+                ? t('Shared and verified. The returned receipt is saved but its signature could not be checked. Recheck it in History when trusted verifier keys are available. Do not resend this request.', 'साझा और सत्यापित। मिली रसीद सहेजी गई है, लेकिन उसके हस्ताक्षर नहीं जाँचे जा सके। विश्वसनीय सत्यापक कुंजियाँ उपलब्ध होने पर इतिहास में फिर जाँचें। यह अनुरोध दोबारा न भेजें।')
+                : done.receipt_warning === 'receipt.missing'
+                  ? t('Shared and verified. The verifier returned no receipt. Do not resend this request.', 'साझा और सत्यापित। सत्यापक ने कोई रसीद नहीं दी। यह अनुरोध दोबारा न भेजें।')
+                  : done.receipt_warning === 'receipt.malformed'
+                    ? t('Shared and verified. The returned receipt was malformed and could not be saved as evidence. Do not resend this request.', 'साझा और सत्यापित। मिली रसीद का प्रारूप गलत था और उसे प्रमाण के रूप में नहीं सहेजा जा सका। यह अनुरोध दोबारा न भेजें।')
+                    : t('Shared and verified, but the returned receipt did not pass verification. Any saved copy is untrusted. Do not resend this request.', 'साझा और सत्यापित, लेकिन मिली रसीद की जाँच सफल नहीं हुई। सहेजी गई प्रति विश्वसनीय नहीं है। यह अनुरोध दोबारा न भेजें।')
+                : t('Shared and verified. A signed consent receipt is in the history.', 'साझा और सत्यापित। हस्ताक्षरित सहमति रसीद इतिहास में है।')
+              : `${t('The verifier rejected it', 'सत्यापनकर्ता ने अस्वीकार किया')}: ${done.result?.error?.message ?? ''}`}
           </p>
         )}
         {done?.status === 'verified' && service && <p className="mt-2 rounded-xl bg-haldi-soft p-3 text-sm" data-testid="share-not-completed">{t('Verified is not the same as done: the service has not confirmed anything yet. Follow the status in Seva.', 'सत्यापित होना पूरा होना नहीं है: सेवा ने अभी कुछ पुष्टि नहीं की। सेवा में स्थिति देखें।')}</p>}
@@ -518,21 +617,17 @@ function Permissions({ w, profile, run, busy }: { w: W; profile: string; run: (l
 }
 
 function History({ w }: { w: W }) {
-  const { t, lang } = useLang();
+  const { t } = useLang();
   const [ok, setOk] = useState<null | boolean>(null);
   useEffect(() => { C.verifyLedger(w.ledger).then((r) => setOk(r.ok)); }, [w.ledger]);
   return (
     <div className="space-y-4">
       <p className={`chip ${ok ? 'bg-teal-soft text-teal' : 'bg-haldi-soft'}`}>{ok ? t('History is intact (hash-chained, tamper-evident)', 'इतिहास सुरक्षित है (हैश-श्रृंखला)') : '…'}</p>
+      <Link className="btn-ghost inline-flex" to={`/activity?profile=${encodeURIComponent(w.profile)}`}>{t('My services', 'मेरी सेवाएँ')} →</Link>
       {w.receipts.length > 0 && (
         <section className="card">
           <h2 className="text-lg font-bold">{t('Consent receipts (signed by the verifier)', 'सहमति रसीदें (सत्यापनकर्ता द्वारा हस्ताक्षरित)')}</h2>
-          <ul className="mt-2 space-y-2">{w.receipts.map((r) => { const p = C.peekReceipt(r); return (
-            <li key={p.jti} className="rounded-xl border border-line p-3">
-              <b>{p.verifier_name}</b> · {lang === 'hi' ? p.purpose.text_hi : p.purpose.text_en}
-              {p.purpose.service && <span className="mt-1 block break-all text-xs" data-testid="receipt-service">{t('Service policy', 'सेवा नीति')}: {p.purpose.service.id} · {p.purpose.service.policy_version} · {t('evidence of consent and verification, not of service completion', 'सहमति और सत्यापन का प्रमाण, सेवा पूरी होने का नहीं')}</span>}
-              <span className="block text-sm">{t('Received', 'प्राप्त')}: {p.data.map((d) => d.claims.map((c) => C.claimLabel(d.vct, c, lang)).join(', ')).join(' + ')} · {t('kept for', 'रखा जाएगा')} {p.retention.days} {t('days', 'दिन')} · {t('grievance', 'शिकायत')}: {p.grievance}</span>
-            </li>); })}</ul>
+          <ul className="mt-2 space-y-2">{w.receipts.map((r, index) => <ReceiptCard key={index} token={r} expectedByHash={w.receiptExpectations} />)}</ul>
         </section>
       )}
       <ol className="card space-y-2">

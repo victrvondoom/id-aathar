@@ -3,6 +3,8 @@ import * as C from '@pratinidhi/core';
 import { api, ApiError } from '../lib/api';
 import { useLang } from '../lib/i18n';
 import type { JourneyResponse } from '../lib/seva';
+import { activityCheckTime, getActivity, markActivityUnavailable, observeActivity, sanitizeJourney, type ReceiptCheck } from '../lib/activity';
+import { cachedRegistry, registry } from '../lib/trust';
 
 const BADGE: Record<C.JourneyState, { cls: string; en: string; hi: string; icon: string }> = {
   'not-started': { cls: 'bg-[#f0eef5] text-[#4b4760]', en: 'Not yet', hi: 'अभी नहीं', icon: '○' },
@@ -56,34 +58,79 @@ export function DimensionList({ view, testid }: { view: C.JourneyView; testid: s
  * Evidence and outcome for one service request, read from the server. Polls only while the service
  * has not answered terminally. Shows references, never claim values or tokens.
  */
-export function JourneyPanel({ rid, principalName, walletReceipts, requestUri, onOpenWallet, onStartAgain, onView }: {
-  rid: string; principalName: string; walletReceipts: string[]; requestUri?: string;
+export function JourneyPanel({ rid, profile, principalName, walletReceipts, requestUri, onOpenWallet, onStartAgain, onView }: {
+  rid: string; profile?: string; principalName: string; walletReceipts: string[]; requestUri?: string;
   onOpenWallet?: (requestUri: string) => void; onStartAgain: () => void; onView?: (j: JourneyResponse | null) => void;
 }) {
   const { t, lang } = useLang();
   const [j, setJ] = useState<JourneyResponse | null>(null);
   const [err, setErr] = useState<{ code: string; message: string } | null>(null);
-  const [match, setMatch] = useState<boolean | null>(null);
+  const [proof, setProof] = useState<ReceiptCheck['state'] | null>(null);
   const [tick, setTick] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [saved, setSaved] = useState(false);
+  const [observedAt, setObservedAt] = useState<string | null>(null);
+  const [requestExpired, setRequestExpired] = useState(false);
 
   useEffect(() => {
     let live = true;
-    api<JourneyResponse>(`/api/services/journeys/${encodeURIComponent(rid)}`).then((r) => { if (live) { setJ(r); setErr(null); onView?.(r); } })
-      .catch((e: unknown) => { if (live) { setErr({ code: e instanceof ApiError ? e.code : 'network', message: e instanceof Error ? e.message : String(e) }); onView?.(null); } });
+    const startedAt = activityCheckTime();
+    setLoading(true);
+    const retained = profile ? getActivity(profile, rid).catch(() => undefined) : Promise.resolve(undefined);
+    retained.then((record) => {
+      if (live) setRequestExpired(!!record?.requestExpiresAt && Date.parse(record.requestExpiresAt) <= Date.now());
+      if (live && record?.observation) {
+        setJ((current) => current ?? record.observation!.data);
+        setObservedAt((current) => current ?? record.observation!.at);
+        setSaved(true);
+      }
+    });
+    void (async () => {
+      try {
+        const r = sanitizeJourney(await api<JourneyResponse>(`/api/services/journeys/${encodeURIComponent(rid)}`), rid, true);
+        // Finish the cache read first so it cannot relabel a later live response as saved.
+        await retained;
+        if (profile) await observeActivity(profile, rid, r, startedAt).catch(() => undefined);
+        if (live) { setJ(r); setSaved(false); setObservedAt(new Date().toISOString()); setErr(null); onView?.(r); }
+      } catch (e) {
+        const code = e instanceof ApiError ? e.code : 'network';
+        const record = profile ? await markActivityUnavailable(profile, rid, code === 'journey.unknown' ? 'expired' : 'offline', startedAt).catch(() => undefined) : undefined;
+        if (live) {
+          if (record?.observation) { setJ(record.observation.data); setObservedAt(record.observation.at); }
+          setSaved(true); setErr({ code, message: e instanceof Error ? e.message : String(e) }); onView?.(null);
+        }
+      } finally { if (live) setLoading(false); }
+    })();
     return () => { live = false; };
-  }, [rid, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [rid, profile, tick]); // eslint-disable-line react-hooks/exhaustive-deps
   const settled = !!j && (C.SERVICE_ACTION_TERMINAL.has(j.action?.status ?? 'submitted') || ['verification-failed', 'policy-not-met', 'policy-changed'].includes(j.journey.stage));
   useEffect(() => {
-    if (settled || err?.code === 'journey.unknown') return;
+    if (settled || err || loading) return;
     const id = setTimeout(() => setTick((n) => n + 1), 1500);
     return () => clearTimeout(id);
-  }, [tick, settled, err?.code]);
+  }, [tick, settled, err, loading]);
   useEffect(() => {
-    if (!j?.consent) { setMatch(null); return; }
-    Promise.all(walletReceipts.map((r) => C.sha256b64u(r))).then((hs) => setMatch(hs.includes(j.consent!.receipt_sha256)));
-  }, [j?.consent?.receipt_sha256, walletReceipts.length]); // eslint-disable-line react-hooks/exhaustive-deps
+    let live = true;
+    setProof(null);
+    if (!j?.consent) return;
+    const current = j;
+    void (async () => {
+      const consent = current.consent!;
+      const hashes = await Promise.all(walletReceipts.map((r) => typeof r === 'string' && r.length <= 65536 ? C.sha256b64u(r) : Promise.resolve('')));
+      const token = walletReceipts[hashes.indexOf(consent.receipt_sha256)];
+      if (!token) { if (live) setProof('missing'); return; }
+      let reg: C.RegistrySnapshot | null;
+      try { reg = await registry(); } catch { reg = cachedRegistry(); }
+      if (!reg) { if (live) setProof('unavailable'); return; }
+      const record = profile ? await getActivity(profile, rid).catch(() => undefined) : undefined;
+      await C.verifyRegisteredReceipt(token, reg, new Date(), { verifierId: current.verifier.id, service: current.service,
+        receiptJti: consent.receipt_jti, receiptSha256: consent.receipt_sha256, presentationDigest: record?.presentationDigest });
+      if (live) setProof('checked');
+    })().catch((e: unknown) => { if (live) setProof(e instanceof C.ProtocolError && ['receipt.issuer_unknown', 'receipt.registry_invalid', 'receipt.key_invalid'].includes(e.code) ? 'unavailable' : 'invalid'); });
+    return () => { live = false; };
+  }, [j?.consent?.receipt_sha256, walletReceipts, profile, rid]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (err) return (
+  if (err && !j) return (
     <section className="card mb-5 border-haldi" role="alert" data-testid="journey-panel" data-stage="unavailable">
       <h2 className="text-xl font-bold">{t('Evidence and service status', 'प्रमाण और सेवा स्थिति')}</h2>
       <p className="mt-2">{err.code === 'journey.unknown'
@@ -101,9 +148,15 @@ export function JourneyPanel({ rid, principalName, walletReceipts, requestUri, o
   const tone = v.completed ? 'border-teal' : ['verification-failed', 'service-failed', 'policy-changed', 'policy-not-met'].includes(v.stage) ? 'border-sindoor' : 'border-violet';
   const actor = j.consent?.actor;
   return (
-    <section className={`card mb-5 min-w-0 border-2 ${tone}`} aria-labelledby="journey-h" data-testid="journey-panel" data-stage={v.stage} data-completed={String(v.completed)}>
-      <p className="label">{t('Checked by the server', 'सर्वर द्वारा जाँचा गया')}</p>
+    <section className={`card mb-5 min-w-0 border-2 ${tone}`} aria-labelledby="journey-h" data-testid="journey-panel" data-stage={v.stage} data-completed={String(v.completed)} data-freshness={saved ? 'saved' : 'live'}>
+      <p className="label">{saved ? t('Saved observation from this device', 'इस उपकरण पर सहेजी गई स्थिति') : t('Checked by the server', 'सर्वर द्वारा जाँचा गया')}</p>
       <h2 id="journey-h" className="text-xl font-bold">{t('Evidence and service status', 'प्रमाण और सेवा स्थिति')}</h2>
+      {observedAt && <p className="mt-1 text-sm" data-testid="journey-last-checked">{saved ? t('Last observed', 'पिछली देखी गई स्थिति') : t('Last checked', 'पिछली जाँच')}: {new Date(observedAt).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN')}</p>}
+      {saved && <div className="mt-3 rounded-xl border border-haldi bg-haldi-soft p-3 text-sm" role="status" data-testid="journey-saved-status">
+        <p className="font-semibold">{t('Saved status only. The current service status is unavailable until a live check succeeds.', 'केवल सहेजी गई स्थिति। लाइव जाँच सफल होने तक वर्तमान सेवा स्थिति उपलब्ध नहीं है।')}</p>
+        {err?.code === 'journey.unknown' && <p>{t('The demo server no longer holds this request. Its last observed status and your local receipt remain available.', 'डेमो सर्वर पर यह अनुरोध अब नहीं है। पिछली देखी गई स्थिति और स्थानीय रसीद उपलब्ध हैं।')}</p>}
+        <button className="btn-ghost mt-2" disabled={loading} onClick={() => setTick((n) => n + 1)}>{t('Check live status', 'लाइव स्थिति जाँचें')}</button>
+      </div>}
       <p className="mt-2 text-lg font-semibold" role="status" aria-live="polite" data-testid="journey-summary">{v.summary[lang]}</p>
       {v.simulated && <p className="mt-2 rounded-xl bg-haldi-soft p-2 text-sm font-semibold" data-testid="journey-simulated">{t('Simulated service: no real hospital, NHA, bank or pension office was contacted. The service responses below come from a demo adapter.', 'सिम्युलेटेड सेवा: किसी वास्तविक अस्पताल, एनएचए, बैंक या पेंशन कार्यालय से संपर्क नहीं हुआ। नीचे के सेवा उत्तर डेमो एडेप्टर से हैं।')}</p>}
 
@@ -118,12 +171,16 @@ export function JourneyPanel({ rid, principalName, walletReceipts, requestUri, o
 
       <div className={`mt-3 rounded-xl p-3 text-sm ${v.completed ? 'bg-teal-soft' : 'bg-violet-soft'}`} data-testid="journey-next">
         <p className="font-semibold">{t('What to do next', 'आगे क्या करें')}</p>
-        <p>{v.next[lang]}</p>
+        <p>{v.stage === 'awaiting-consent' && (saved || requestExpired)
+          ? t('Check live status when connected, or review a fresh request. Saved status does not extend the earlier request’s consent window.', 'कनेक्ट होने पर लाइव स्थिति जाँचें या नए अनुरोध की समीक्षा करें। सहेजी गई स्थिति पुराने अनुरोध का सहमति समय नहीं बढ़ाती।')
+          : v.next[lang]}</p>
+        {requestExpired && v.stage === 'awaiting-consent' && <p className="mt-2 font-semibold" data-testid="journey-consent-expired">{t('This consent request has expired. Review a fresh request before sharing; a pending server record does not extend its expiry.', 'यह सहमति अनुरोध समाप्त हो गया है। साझा करने से पहले नए अनुरोध की समीक्षा करें; सर्वर पर लंबित रिकॉर्ड से समय नहीं बढ़ता।')}</p>}
         {j.action_error && <p className="mt-1">{t('The service adapter did not answer. Your verification stands, but nothing is confirmed.', 'सेवा एडेप्टर ने उत्तर नहीं दिया। आपका सत्यापन मान्य है, पर कुछ भी पुष्ट नहीं है।')}</p>}
         <div className="mt-2 flex flex-wrap gap-2">
-          {v.stage === 'awaiting-consent' && requestUri && onOpenWallet && <button className="btn-primary" onClick={() => onOpenWallet(requestUri)}>{t('Open the request in the wallet', 'वॉलेट में अनुरोध खोलें')}</button>}
+          {!saved && !requestExpired && v.stage === 'awaiting-consent' && requestUri && onOpenWallet && <button className="btn-primary" onClick={() => onOpenWallet(requestUri)}>{t('Open the request in the wallet', 'वॉलेट में अनुरोध खोलें')}</button>}
           {['verification-failed', 'service-failed', 'policy-changed', 'policy-not-met', 'completed'].includes(v.stage) && <button className="btn-ghost" onClick={onStartAgain}>{v.stage === 'completed' ? t('Plan another request', 'दूसरा अनुरोध बनाएँ') : t('Start a fresh request', 'नया अनुरोध शुरू करें')}</button>}
-          {!settled && <span className="text-xs text-[#6b6780]" aria-hidden>{t('Updating…', 'अपडेट हो रहा है…')}</span>}
+          {(saved || requestExpired) && !['verification-failed', 'service-failed', 'policy-changed', 'policy-not-met', 'completed'].includes(v.stage) && <button className="btn-ghost" onClick={onStartAgain}>{t('Review a fresh request', 'नए अनुरोध की समीक्षा करें')}</button>}
+          {!saved && !settled && <span className="text-xs text-[#6b6780]" aria-hidden>{t('Updating…', 'अपडेट हो रहा है…')}</span>}
         </div>
       </div>
 
@@ -140,7 +197,9 @@ export function JourneyPanel({ rid, principalName, walletReceipts, requestUri, o
           <Ref label={t('Request reference', 'अनुरोध संदर्भ')} v={j.request_ref} />
           {j.consent && <Ref label={t('Consent receipt', 'सहमति रसीद')} v={j.consent.receipt_jti} />}
           {j.consent && <Ref label={t('Receipt hash (SHA-256)', 'रसीद हैश (SHA-256)')} v={j.consent.receipt_sha256} />}
-          {j.consent && <div><dt className="font-semibold">{t('Receipt in this wallet', 'इस वॉलेट में रसीद')}</dt><dd data-testid="receipt-match">{match === null ? '…' : match ? t('✓ Matches the signed receipt held here', '✓ यहाँ रखी हस्ताक्षरित रसीद से मेल खाती है') : t('Not held in this wallet (it may belong to the helper’s or agent’s device)', 'इस वॉलेट में नहीं (यह सहायक या एजेंट के उपकरण पर हो सकती है)')}</dd></div>}
+          {j.consent && <div><dt className="font-semibold">{t('Receipt in this wallet', 'इस वॉलेट में रसीद')}</dt><dd data-testid="receipt-match" data-state={proof ?? 'checking'}>{proof === null ? '…' : proof === 'checked' ? t('✓ Matches the signed receipt held here · signature and context checked', '✓ यहाँ रखी हस्ताक्षरित रसीद से मेल खाती है · हस्ताक्षर और संदर्भ जाँचे गए') : proof === 'invalid' ? t('Receipt could not be verified. Do not rely on this copy.', 'रसीद सत्यापित नहीं हुई। इस प्रति पर भरोसा न करें।') : proof === 'unavailable' ? t('Signature not checked: trusted verifier keys are unavailable.', 'हस्ताक्षर नहीं जाँचे गए: विश्वसनीय सत्यापक कुंजियाँ उपलब्ध नहीं हैं।') : t('Not held in this wallet (it may belong to the helper’s or agent’s device)', 'इस वॉलेट में नहीं (यह सहायक या एजेंट के उपकरण पर हो सकती है)')}</dd>
+            {proof === 'checked' && <p className="mt-1 text-xs">{t('Checked using a known registry key. This confirms the receipt signature, not current authorization or service completion.', 'ज्ञात रजिस्ट्री कुंजी से जाँच हुई। यह रसीद के हस्ताक्षर की पुष्टि है, वर्तमान अनुमति या सेवा पूर्ण होने की नहीं।')}</p>}
+          </div>}
           {j.consent && <div><dt className="font-semibold">{t('Fields shared (names only)', 'साझा फ़ील्ड (केवल नाम)')}</dt><dd>{j.consent.disclosed.map((d) => d.claims.map((c) => C.claimLabel(d.vct, c, lang)).join(', ')).join(' + ')}</dd></div>}
           {j.action && <Ref label={t('Service reference', 'सेवा संदर्भ')} v={j.action.reference} />}
           {j.action && <div><dt className="font-semibold">{t('Adapter', 'एडेप्टर')}</dt><dd>{j.action.adapter}{j.action.simulated ? ` · ${t('simulated', 'सिम्युलेटेड')}` : ''}</dd></div>}

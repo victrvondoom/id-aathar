@@ -11,6 +11,7 @@ export * from './verify';
 export * from './registry-types';
 export * from './kavach';
 export * from './receipt';
+export * from './receipt-inspection';
 export * from './ledger';
 export * from './merkle';
 export * from './transport';
