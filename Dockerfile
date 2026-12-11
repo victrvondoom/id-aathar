@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:22-slim AS build
+FROM node:25-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/core/package.json packages/core/
@@ -9,7 +9,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY . .
 RUN npm run build -w @pratinidhi/web && npm prune --omit=dev --ignore-scripts
 
-FROM node:22-slim
+FROM node:25-slim
 WORKDIR /app
 # Behind a domain, set PUBLIC_ORIGIN=https://your.domain (and TRUST_PROXY=1 behind one reverse proxy);
 # without it the server only answers to localhost Host headers (DNS-rebinding / Host-injection protection).
