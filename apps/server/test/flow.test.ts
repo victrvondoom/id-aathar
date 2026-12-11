@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const B = 'http://t.local';
+const B = 'http://localhost';
 const DAY = 86400_000;
 
 describe('end-to-end: issue → delegate → agent books → revoke', async () => {

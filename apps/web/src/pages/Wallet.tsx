@@ -594,8 +594,10 @@ function SecureQrImport({ w, resident, run, busy }: { w: W; resident: string; ru
   const [hint, setHint] = useState('');
   const [d, setD] = useState<C.SecureQrVerified | null>(null);
   const [err, setErr] = useState('');
+  const [otp, setOtp] = useState<ops.SecureQrChallenge | null>(null);
+  const [code, setCode] = useState('');
   const check = async (text: string) => {
-    setQr(text); setD(null); setErr('');
+    setQr(text); setD(null); setErr(''); setOtp(null); setCode('');
     try { setD(await ops.previewSecureQr(text)); } catch (e) { setErr(`${(e as C.ProtocolError).code ?? 'error'}: ${(e as Error).message}`); }
   };
   const fromImage = async (f: File) => {
@@ -636,13 +638,30 @@ function SecureQrImport({ w, resident, run, busy }: { w: W; resident: string; ru
               {d.generatedAt && <div className="text-xs text-[#6b6780]">{t('QR generated', 'QR बना')} {d.generatedAt.slice(0, 10)}</div>}
             </dl>
           </div>
-          <label className="mt-3 block text-sm font-semibold">{t('Mobile number registered with this Aadhaar', 'इस आधार से जुड़ा मोबाइल नंबर')}
-            <input inputMode="numeric" className="mt-1 w-full rounded-lg border p-2" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder={hint ? `${t('demo', 'डेमो')}: ${hint}` : '98xxxxxxxx'} />
-          </label>
-          <p className="text-xs text-[#6b6780]">{t('A photocopy of someone’s card is not enough: the issuer checks this against the hash inside the QR. 5 wrong tries lock the QR.', 'किसी के कार्ड की फ़ोटोकॉपी काफ़ी नहीं: जारीकर्ता इसे QR के अंदर के हैश से मिलाता है। 5 गलत प्रयास पर QR लॉक।')}</p>
-          <button className="btn-primary mt-2 w-full" disabled={busy || mobile.replace(/\D/g, '').length < 10} onClick={() => run(t('Creating your Aadhaar VC…', 'आपका आधार VC बन रहा है…'), () => ops.importSecureQr(w, qr, mobile))}>
-            {t('Create my Aadhaar VC', 'मेरा आधार VC बनाएँ')}
-          </button>
+          {!otp ? (<>
+            <label className="mt-3 block text-sm font-semibold">{t('Mobile number registered with this Aadhaar', 'इस आधार से जुड़ा मोबाइल नंबर')}
+              <input inputMode="numeric" className="mt-1 w-full rounded-lg border p-2" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder={hint ? `${t('demo', 'डेमो')}: ${hint}` : '98xxxxxxxx'} />
+            </label>
+            <p className="text-xs text-[#6b6780]">{t('A photocopy of someone’s card is not enough: the issuer checks this number against the hash inside the QR, then sends a one-time code to it. 5 wrong numbers lock the QR.', 'किसी के कार्ड की फ़ोटोकॉपी काफ़ी नहीं: जारीकर्ता यह नंबर QR के अंदर के हैश से मिलाता है, फिर उस पर एक बार का कोड भेजता है। 5 गलत नंबर पर QR लॉक।')}</p>
+            <button className="btn-primary mt-2 w-full" disabled={busy || mobile.replace(/\D/g, '').length < 10} onClick={() => run(t('Sending a code to your mobile…', 'आपके मोबाइल पर कोड भेजा जा रहा है…'), async () => { setOtp(await ops.requestSecureQrOtp(qr, mobile)); })}>
+              {t('Send code to my mobile', 'मेरे मोबाइल पर कोड भेजें')}
+            </button>
+          </>) : (<>
+            <p className="mt-3 text-sm font-semibold" data-testid="otp-sent">{t('Code sent to', 'कोड भेजा गया')} {otp.sent_to} · {t('valid for', 'मान्य')} {Math.round(otp.expires_in / 60)} {t('min', 'मिनट')}</p>
+            {otp.simulated_sms && (
+              <div className="mt-2 rounded-lg border border-dashed border-[#c9c3dc] bg-white p-2 text-xs" data-testid="simulated-sms">
+                <p className="font-semibold">📱 {t('Demo SMS (no SMS gateway configured)', 'डेमो SMS (कोई SMS गेटवे नहीं)')}</p>
+                <p>{otp.simulated_sms.text}</p>
+              </div>
+            )}
+            <label className="mt-2 block text-sm font-semibold">{t('6-digit code', '6 अंकों का कोड')}
+              <input inputMode="numeric" autoComplete="one-time-code" maxLength={6} className="mt-1 w-full rounded-lg border p-2 tracking-widest" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
+            </label>
+            <button className="btn-primary mt-2 w-full" disabled={busy || code.length !== 6} onClick={() => run(t('Creating your Aadhaar VC…', 'आपका आधार VC बन रहा है…'), () => ops.completeSecureQr(w, otp.challenge, code))}>
+              {t('Verify code and create my Aadhaar VC', 'कोड जाँचें और मेरा आधार VC बनाएँ')}
+            </button>
+            <button type="button" className="btn-ghost mt-1 w-full text-sm" onClick={() => { setOtp(null); setCode(''); }}>{t('Change number', 'नंबर बदलें')}</button>
+          </>)}
         </div>
       )}
     </section>

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('Aadhaar Secure QR → VC: on-device signature check, photo-of-QR decode, mobile binding', async ({ page }) => {
+test('Aadhaar Secure QR → VC: on-device signature check, photo-of-QR decode, mobile binding + one-time code', async ({ page }) => {
   test.setTimeout(60_000);
   await page.goto('/wallet/meena');
   await page.getByRole('button', { name: /Import from your Aadhaar Secure QR/ }).click();
@@ -27,13 +27,22 @@ test('Aadhaar Secure QR → VC: on-device signature check, photo-of-QR decode, m
   await expect(preview).toContainText('Meena Sharma');
   await page.screenshot({ path: 'docs/screenshots/19-secure-qr-preview.png' });
 
-  // Wrong mobile is refused by the issuer; the right one yields the VC.
+  // Wrong mobile is refused by the issuer; the right one gets a one-time code, and the code yields the VC.
   const mobile = page.getByLabel('Mobile number registered with this Aadhaar');
   await mobile.fill('9123456789');
-  await page.getByRole('button', { name: 'Create my Aadhaar VC' }).click();
+  await page.getByRole('button', { name: 'Send code to my mobile' }).click();
   await expect(page.getByRole('alert').first()).toContainText(/mobile/i);
   await mobile.fill('9000006402');
-  await page.getByRole('button', { name: 'Create my Aadhaar VC' }).click();
+  await page.getByRole('button', { name: 'Send code to my mobile' }).click();
+  await expect(page.getByTestId('otp-sent')).toContainText('6402');
+  const sms = await page.getByTestId('simulated-sms').innerText();
+  const code = sms.match(/\b(\d{6})\b/)![1]!;
+  const box6 = page.getByLabel('6-digit code');
+  await box6.fill(code === '000000' ? '111111' : '000000');
+  await page.getByRole('button', { name: 'Verify code and create my Aadhaar VC' }).click();
+  await expect(page.getByRole('alert').first()).toContainText(/tries left/i);
+  await box6.fill(code);
+  await page.getByRole('button', { name: 'Verify code and create my Aadhaar VC' }).click();
   await expect(page.getByTestId('vc-source')).toContainText('Secure QR');
   await expect(page.getByLabel('Aadhaar Verifiable Credential')).toContainText('Meena Sharma');
   await page.screenshot({ path: 'docs/screenshots/20-secure-qr-vc.png' });

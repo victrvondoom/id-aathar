@@ -58,9 +58,14 @@ export async function secureQrAnchors(): Promise<C.SecureQrAnchor[]> {
 export async function previewSecureQr(qr: string) {
   return C.verifySecureQr(qr, await secureQrAnchors());
 }
-/** Exchange a verified Secure QR + registered mobile for an Aadhaar VC (3 pairwise copies). */
-export async function importSecureQr(w: Wallet, qr: string, mobile: string) {
-  const offer = await api('/api/issuers/uidai/secure-qr/offer', { qr, mobile });
+export type SecureQrChallenge = { challenge: string; sent_to: string; expires_in: number; simulated_sms?: { to: string; text: string; code: string } };
+/** Step 1: the issuer checks the mobile against the hash inside the QR, then sends a one-time code to it. */
+export async function requestSecureQrOtp(qr: string, mobile: string) {
+  return api<SecureQrChallenge>('/api/issuers/uidai/secure-qr/otp', { qr, mobile });
+}
+/** Step 2: the code proves the person holds that phone now; exchange it for an Aadhaar VC (3 pairwise copies). */
+export async function completeSecureQr(w: Wallet, challenge: string, code: string) {
+  const offer = await api('/api/issuers/uidai/secure-qr/offer', { challenge, code });
   await receiveCredential(w, offer.grants[PREAUTH]['pre-authorized_code'], C.SIM_ISSUERS.UIDAI, 3);
 }
 export async function demoSecureQr(residentId: string) {
@@ -92,7 +97,7 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   if (cover) {
     const mandate = C.decodeMandate(cover.bundle.chain[cover.bundle.chain.length - 1]!);
     const held = cover.bundle.credentials.map((c, i) => ({ id: `m${i}`, vct: c.vct, sdJwt: c.sdJwt, key: w.key }));
-    const assessment = await C.assessRequest({ request, trust, registration, held, mandateScope: mandate.scope, now: new Date() });
+    const assessment = await C.assessRequest({ request, trust, registration, held, mandateScope: mandate.scope, registry: reg, now: new Date() });
     return { jwt, request, trust, registration, assessment, rid: ridOf(request), held, onBehalf: { bundle: cover.bundle, jti: cover.jti, mandate } };
   }
 
@@ -117,7 +122,7 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
     }
     held.push({ id: chosen.id, vct, sdJwt: chosen.sdJwt, key: chosen.key ?? w.key, pairwise: chosen.pairwise });
   }
-  const assessment = await C.assessRequest({ request, trust, registration, held, now: new Date() });
+  const assessment = await C.assessRequest({ request, trust, registration, held, registry: reg, now: new Date() });
   return { jwt, request, trust, registration, assessment, rid: ridOf(request), held };
 }
 

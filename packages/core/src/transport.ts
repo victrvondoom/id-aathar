@@ -29,6 +29,9 @@ export async function openDrop(ciphertext: string, keyB64: string): Promise<stri
 }
 
 export const DIDAUTH_TYP = 'didauth+jwt';
+/** Longest accepted sign-in token lifetime, and the clock skew tolerated on its iat. */
+export const DIDAUTH_MAX_LIFETIME_S = 300;
+export const DIDAUTH_SKEW_S = 60;
 
 export async function createDidAuth(args: { key: CryptoKey; jwk: JWK; aud: string; now: Date }): Promise<string> {
   const iat = epochSeconds(args.now);
@@ -44,6 +47,15 @@ export async function verifyDidAuth(token: string, aud: string, now: Date): Prom
     errorPrefix: 'didauth',
   });
   if (payload.aud !== aud) throw new ProtocolError('didauth.aud_mismatch');
+  // A sign-in token is a short-lived, single-use proof of key possession. Without exp the server's replay cache
+  // could not know how long to remember it; a far-future exp or iat would let one captured token work for days.
+  const { iat, exp, jti } = payload as { iat?: unknown; exp?: unknown; jti?: unknown };
+  if (typeof iat !== 'number' || typeof exp !== 'number' || !Number.isFinite(iat) || !Number.isFinite(exp)) {
+    throw new ProtocolError('didauth.lifetime_invalid', 'Sign-in token must carry iat and exp');
+  }
+  if (exp - iat > DIDAUTH_MAX_LIFETIME_S || exp <= iat) throw new ProtocolError('didauth.lifetime_invalid', `Sign-in token may live at most ${DIDAUTH_MAX_LIFETIME_S} s`);
+  if (iat > epochSeconds(now) + DIDAUTH_SKEW_S) throw new ProtocolError('didauth.iat_future', 'Sign-in token is dated in the future');
+  if (typeof jti !== 'string' || jti.length < 8 || jti.length > 128) throw new ProtocolError('didauth.no_jti', 'Sign-in token needs a unique id');
   return payload.iss;
 }
 

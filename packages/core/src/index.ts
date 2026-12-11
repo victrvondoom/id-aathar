@@ -1,4 +1,5 @@
 export * from './errors';
+export * from './compress';
 export * from './encoding';
 export * from './keys';
 export * from './jwt';

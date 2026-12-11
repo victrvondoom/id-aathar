@@ -14,6 +14,8 @@ export interface OvseRegistration {
   retention_days: number;
   grievance: string;
   jwk: JWK;
+  /** Origins its OID4VP `response_uri` may point to. Wallets refuse to send an answer anywhere else. */
+  response_origins?: string[];
 }
 
 export interface IssuerRegistration {
@@ -38,4 +40,6 @@ export interface RegistrySnapshot {
   issuers: IssuerRegistration[];
   ovses: OvseRegistration[];
   agents: AgentRegistration[];
+  /** The mandate transparency log and the key that signs its tree heads. */
+  log?: { id: string; jwk: JWK };
 }

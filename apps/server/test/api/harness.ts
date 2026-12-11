@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createApp } from '../../src/app';
 
 export const LIVE = process.env.API_BASE_URL?.replace(/\/$/, '');
-const B = 'http://t.local';
+const B = 'http://localhost';
 
 export type Res = { status: number; headers: Headers; text: string; json: any };
 export type Send = (method: string, path: string, init?: { body?: string | null; json?: unknown; headers?: Record<string, string> }) => Promise<Res>;
@@ -42,6 +42,7 @@ export const CONTRACT: Array<{ method: 'GET' | 'POST'; path: string; sample: str
   { method: 'GET', path: '/api/residents', sample: '/api/residents', bare: 200 },
   { method: 'POST', path: '/api/issuers/uidai/offer', sample: '/api/issuers/uidai/offer', bare: 400, error: 'request.invalid' },
   { method: 'GET', path: '/api/issuers/uidai/secure-qr/anchors', sample: '/api/issuers/uidai/secure-qr/anchors', bare: 200 },
+  { method: 'POST', path: '/api/issuers/uidai/secure-qr/otp', sample: '/api/issuers/uidai/secure-qr/otp', bare: 400, error: 'request.invalid' },
   { method: 'POST', path: '/api/issuers/uidai/secure-qr/offer', sample: '/api/issuers/uidai/secure-qr/offer', bare: 400, error: 'request.invalid' },
   { method: 'GET', path: '/api/demo/secure-qr/:residentId', sample: '/api/demo/secure-qr/nobody', bare: 400, error: 'issuer.resident_unknown' },
   { method: 'POST', path: '/api/issuers/token', sample: '/api/issuers/token', bare: 400, error: 'request.invalid' },
@@ -56,6 +57,8 @@ export const CONTRACT: Array<{ method: 'GET' | 'POST'; path: string; sample: str
   { method: 'POST', path: '/api/status/mandates/revoke', sample: '/api/status/mandates/revoke', bare: 400, error: 'request.invalid' },
   { method: 'GET', path: '/api/status/mandates/:jti', sample: '/api/status/mandates/nope', bare: 404, error: 'status.unknown' },
   { method: 'GET', path: '/api/status/log', sample: '/api/status/log', bare: 200 },
+  { method: 'GET', path: '/api/status/log/proof', sample: '/api/status/log/proof', bare: 400, error: 'log.range_invalid' },
+  { method: 'GET', path: '/api/status/log/consistency', sample: '/api/status/log/consistency', bare: 400, error: 'log.range_invalid' },
   { method: 'POST', path: '/api/relay/drops', sample: '/api/relay/drops', bare: 400, error: 'request.invalid' },
   { method: 'GET', path: '/api/relay/drops/:id', sample: '/api/relay/drops/nope', bare: 404, error: 'drop.unknown' },
   { method: 'GET', path: '/api/inbox', sample: '/api/inbox', bare: 401, error: 'didauth.malformed' },

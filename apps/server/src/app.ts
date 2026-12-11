@@ -10,6 +10,7 @@ import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
 import { loadKeys, type ServerKeys } from './keys';
 import { claimsFromSecureQr, loadSecureQrTrust } from './secureqr';
+import { BoundedMap, clientAddress, hostPolicy, maskMobile, RateLimiter, sameBytes, sixDigitCode } from './security';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -21,6 +22,29 @@ type Offer = { code: string; issuer: 'uidai' | 'nha'; claims: Record<string, unk
 type Recovery = { id: string; residentId: string; holder: string; newDid: string; newTp: string; approvals: string[]; status: 'pending' | 'approved'; offer?: string; createdAt: number; deactivated?: number };
 type MandateRec = { jwt: string; payload: C.MandatePayload; revoked: boolean; revokedBy?: string; uses: number; consumed: Set<string>; registeredAt: number; activation?: { by: string; basis: string; at: string } };
 type Ask = { id: string; kind: 'cosign' | 'presence'; rid: string; mandate?: string; to: string[]; from: string; answers: Record<string, string>; createdAt: number };
+type QrChallenge = { id: string; ref: string; mac: Uint8Array; attempts: number; mobile: string; claims: Record<string, unknown>; residentId: string; evidence: Record<string, unknown> };
+type InboxItem = { ts: string; kind: string; data: Record<string, unknown> };
+
+const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+/** Limits on what unauthenticated callers can make the server hold (memory and the state file). */
+export const LIMITS = {
+  sessions: { max: 5000, ttlMs: 6 * HOUR },
+  offers: { max: 10_000, ttlMs: 15 * MIN, recoveryTtlMs: 7 * DAY },
+  tokens: { max: 10_000, ttlMs: 5 * MIN },
+  drops: { max: 5000, ttlMs: DAY, maxBytes: 64 * 1024 * 1024 },
+  inbox: { dids: 20_000, perDid: 50, total: 50_000, ttlMs: 30 * DAY },
+  recoveries: { max: 5000, ttlMs: 14 * DAY },
+  asks: { max: 5000, ttlMs: HOUR },
+  didAuthReplay: { max: 100_000 },
+  qrLockouts: { max: 50_000, ttlMs: DAY, failures: 5 },
+  qrOtp: { ttlMs: 5 * MIN, attempts: 3, sendsPerWindow: 3, windowMs: 15 * MIN },
+  mandates: { max: 100_000, pruneAfterExpiryMs: 7 * DAY },
+  logEventsShown: 1000,
+  agentBundles: 200,
+  agentTasks: 50,
+  /** Fraction of the status list's slots that may be used before issuance fails closed. */
+  statusListFill: 0.9,
+} as const;
 
 const PURPOSE_TEXT: Record<string, [string, string]> = {
   'healthcare.appointment': ['Book a cataract consultation (Ayushman Vay Vandana)', 'मोतियाबिंद जाँच अपॉइंटमेंट (आयुष्मान वय वंदना)'],
@@ -32,11 +56,13 @@ const PURPOSE_TEXT: Record<string, [string, string]> = {
 };
 
 /** HTTP status for a protocol error code. Everything not listed is a 400 (the request was understood and refused). */
-export function statusFor(code: string): 400 | 401 | 403 | 404 | 405 | 413 | 415 | 429 | 500 {
+export function statusFor(code: string): 400 | 401 | 403 | 404 | 405 | 413 | 415 | 421 | 429 | 500 | 503 {
   if (code === 'request.content_type') return 415;
   if (code === 'request.method_not_allowed') return 405;
-  if (code === 'demo.disabled') return 403;
-  if (code === 'rate.limited' || code === 'secureqr.locked') return 429;
+  if (code === 'request.host_not_allowed') return 421;
+  if (code === 'demo.disabled' || code === 'request.cross_site') return 403;
+  if (code === 'rate.limited' || code === 'secureqr.locked' || code === 'secureqr.otp_throttled' || code === 'secureqr.otp_locked') return 429;
+  if (code === 'secureqr.otp_unavailable' || code === 'issuer.capacity' || code === 'status.registry_full') return 503;
   if (code === 'body.too_large') return 413;
   if (code.startsWith('didauth.') || code === 'issuer.token_invalid') return 401;
   if (code.endsWith('.unknown')) return 404; // the resource named in the URL (session, ask, drop, ...) does not exist
@@ -44,19 +70,45 @@ export function statusFor(code: string): 400 | 401 | 403 | 404 | 405 | 413 | 415
   return 400;
 }
 
-export async function createApp(opts: { dataDir: string; now?: () => Date; demo?: boolean; rateLimit?: boolean; persist?: boolean }) {
+export interface AppOptions {
+  dataDir: string;
+  now?: () => Date;
+  demo?: boolean;
+  rateLimit?: boolean;
+  persist?: boolean;
+  /** Canonical origin (PUBLIC_ORIGIN). Signed URLs use it; without it only loopback and `allowedHosts` are answered. */
+  publicOrigin?: string;
+  /** Extra Host names to answer to (ALLOWED_HOSTS), e.g. a LAN address for testing on a phone. */
+  allowedHosts?: string[];
+  /** Number of reverse proxies in front (TRUST_PROXY): the client is that many X-Forwarded-For hops from the right. */
+  trustProxy?: number;
+  /** SMS gateway for Secure QR one-time codes. Without one, demo mode shows the code on screen; production refuses. */
+  sms?: (to: string, text: string) => Promise<void>;
+}
+
+const envList = (v?: string) => (v ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+export const trustProxyHops = (v?: string) => (v === 'true' ? 1 : Math.max(0, Math.min(10, Number.parseInt(v ?? '0', 10) || 0)));
+
+export async function createApp(opts: AppOptions) {
   const demo = opts.demo ?? process.env.PRATINIDHI_DEMO !== '0';
   const now = opts.now ?? (() => new Date());
+  const nowMs = () => now().getTime();
+  const policy = hostPolicy({ publicOrigin: opts.publicOrigin ?? (process.env.PUBLIC_ORIGIN || undefined), allowedHosts: opts.allowedHosts ?? envList(process.env.ALLOWED_HOSTS) });
+  const trustProxy = opts.trustProxy ?? trustProxyHops(process.env.TRUST_PROXY);
   const keys: ServerKeys = await loadKeys(opts.dataDir);
   const secureQr = await loadSecureQrTrust(opts.dataDir, demo);
-  const qrFails = new Map<string, number>();
-  const sessions = new Map<string, Session>();
-  const offers = new Map<string, Offer>();
-  const tokens = new Map<string, Offer>();
+  const qrFails = new BoundedMap<string, number>({ ...LIMITS.qrLockouts, now: nowMs });
+  const qrChallenges = new BoundedMap<string, QrChallenge>({ max: 5000, ttlMs: LIMITS.qrOtp.ttlMs, now: nowMs });
+  const qrSends = new BoundedMap<string, number>({ max: 50_000, ttlMs: LIMITS.qrOtp.windowMs, now: nowMs });
+  const otpKey = await crypto.subtle.importKey('raw', crypto.getRandomValues(new Uint8Array(32)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const otpMac = async (challenge: string, code: string) => new Uint8Array(await crypto.subtle.sign('HMAC', otpKey, C.utf8(`${challenge}|${code}`)));
+  const sessions = new BoundedMap<string, Session>({ ...LIMITS.sessions, now: nowMs });
+  const offers = new BoundedMap<string, Offer>({ ...LIMITS.offers, now: nowMs });
+  const tokens = new BoundedMap<string, Offer>({ ...LIMITS.tokens, now: nowMs });
   const mandates = new Map<string, MandateRec>();
-  const drops = new Map<string, { ciphertext: string; exp: number }>();
-  const inbox = new Map<string, Array<{ ts: string; kind: string; data: Record<string, unknown> }>>();
-  const logLeaves: Uint8Array[] = [];
+  const drops = new BoundedMap<string, { ciphertext: string }>({ max: LIMITS.drops.max, ttlMs: LIMITS.drops.ttlMs, maxWeight: LIMITS.drops.maxBytes, weigh: (d) => d.ciphertext.length, now: nowMs });
+  const inbox = new BoundedMap<string, InboxItem[]>({ max: LIMITS.inbox.dids, ttlMs: LIMITS.inbox.ttlMs, weigh: (l) => l.length, maxWeight: LIMITS.inbox.total, now: nowMs });
+  const tlog = new C.MerkleLog();
   const logEvents: Array<{ index: number; type: string; jti: string; ts: string }> = [];
   const agentState: { bundles: C.MandateBundle[]; tasks: unknown[] } = { bundles: [], tasks: [] };
   const issued = new Map<number, { active: boolean; residentId?: string; holderTp: string }>(); // credential status by random index
@@ -72,10 +124,13 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     if (g?.pending && g.pending.effectiveAt <= now().getTime()) guardianSets.set(rid, { jwt: g.pending.jwt, set: g.pending.set });
     return guardianSets.get(rid);
   };
-  const recoveries = new Map<string, Recovery>();
+  const recoveries = new BoundedMap<string, Recovery>({ ...LIMITS.recoveries, now: nowMs });
   const deactivate = (idx: number) => { const v = issued.get(idx); if (v?.active) { v.active = false; C.setStatus(statusBits, idx, 1); return 1; } return 0; };
-  const lastSeen = new Map<string, number>(); // principal DID → last check-in (incapacity switch)
-  const asks = new Map<string, Ask>();
+  // principal DID → last check-in (incapacity switch). Kept only for principals who have an incapacity mandate, so a
+  // flood of throwaway DIDs cannot grow it (or push out a real principal's check-in and wake a dormant mandate).
+  const lastSeen = new Map<string, number>();
+  const activationPrincipals = new Set<string>();
+  const asks = new BoundedMap<string, Ask>({ ...LIMITS.asks, now: nowMs });
 
   // ---------------------------------------------------------------- trust registry
   const A = C.VCT.AADHAAR, P = C.VCT.PMJAY;
@@ -130,6 +185,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     ovses,
     agents: [{ id: 'agent:sahayak', did: agentDid, name: 'Sahayak AI', provider: 'Pratinidhi Labs (demo)', capabilities: ['healthcare.appointment', 'banking.document_collection'], status: 'active', human_in_loop: 'Principal notified on every use; payments always need human approval' }],
   };
+  /** The registry as wallets see it: every OVSE answer must go back to this server's own origin. */
+  const registryFor = (base: string): C.RegistrySnapshot => ({ ...registry, ovses: ovses.map((o) => ({ ...o, response_origins: [base] })), log: { id: C.REGISTRY_ID, jwk: keys.registry.publicJwk } });
   const issuerJwk = async (iss: string, kid?: string) => {
     const i = registry.issuers.find((x) => x.id === iss);
     let k: C.JWK | undefined;
@@ -141,19 +198,30 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   // ---------------------------------------------------------------- mandate registry + log
   async function log(type: string, jti: string) {
     const leaf = await C.leafHash(C.utf8(C.canonicalJson({ type, jti: await C.sha256b64u(jti), ts: now().toISOString() })));
-    logLeaves.push(leaf);
-    logEvents.push({ index: logLeaves.length - 1, type, jti, ts: now().toISOString() });
-    return logLeaves.length - 1;
+    const index = await tlog.append(leaf); // O(log n): only the subtrees this leaf completes are hashed
+    logEvents.push({ index, type, jti, ts: now().toISOString() });
+    if (logEvents.length > LIMITS.logEventsShown) logEvents.splice(0, logEvents.length - LIMITS.logEventsShown);
+    return index;
   }
+  // Signed tree heads are cached per tree size (re-signed at most once a minute) so reading the log costs no signing.
+  let sthCache: { size: number; at: number; head: { tree_size: number; root_hash: string; sth: string } } | null = null;
   async function treeHead() {
-    const root = await C.merkleRoot(logLeaves);
-    const sth = await C.signJwt({ iss: C.REGISTRY_ID, tree_size: logLeaves.length, root_hash: root, iat: C.epochSeconds(now()) }, { key: keys.registry.privateKey, typ: 'tree-head+jwt' });
-    return { tree_size: logLeaves.length, root_hash: root, sth };
+    const size = tlog.size;
+    if (sthCache && sthCache.size === size && nowMs() - sthCache.at < MIN) return sthCache.head;
+    const root = await tlog.root();
+    const sth = await C.signJwt({ iss: C.REGISTRY_ID, tree_size: size, root_hash: root, iat: C.epochSeconds(now()) }, { key: keys.registry.privateKey, typ: 'tree-head+jwt' });
+    sthCache = { size, at: nowMs(), head: { tree_size: size, root_hash: root, sth } };
+    return sthCache.head;
   }
   function notify(did: string, kind: string, data: Record<string, unknown>) {
     const list = inbox.get(did) ?? [];
     list.push({ ts: now().toISOString(), kind, data });
-    inbox.set(did, list.slice(-100));
+    inbox.set(did, list.slice(-LIMITS.inbox.perDid));
+  }
+  /** Expired mandates can never be used again (every link's exp is checked); drop them a week after expiry. */
+  function pruneMandates() {
+    const cutoff = nowMs() - LIMITS.mandates.pruneAfterExpiryMs;
+    for (const [k, m] of mandates) if (m.payload.exp * 1000 < cutoff) mandates.delete(k);
   }
   function chainOf(jti: string): MandateRec[] {
     const out: MandateRec[] = [];
@@ -210,7 +278,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       responseUri: `${base}/api/ovse/requests/${id}/response`, dcql: { credentials },
       purpose: { code: purposeCode, text_en: en, text_hi: hi, ...(PRESENCE_PURPOSES.has(purposeCode) ? { presence_required: true } : {}), ...(HIGH_ASSURANCE_PURPOSES.has(purposeCode) ? { min_assurance: 'high' as const } : {}) }, now: now(),
     });
-    sessions.set(id, { id, ovse: ovseId, jwt, request, status: 'pending', createdAt: Date.now(), meta });
+    sessions.set(id, { id, ovse: ovseId, jwt, request, status: 'pending', createdAt: nowMs(), meta });
     return { id, request_uri: `${base}/api/ovse/requests/${id}/object`, link: `openid4vp://?client_id=${encodeURIComponent(reg.id)}&request_uri=${encodeURIComponent(`${base}/api/ovse/requests/${id}/object`)}` };
   }
 
@@ -270,8 +338,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return s;
   }
 
-  const seenAuth = new Map<string, number>();
-  /** DID-auth with replay protection: each token (jti) is accepted once within its 5-minute life. */
+  const seenAuth = new BoundedMap<string, true>({ max: LIMITS.didAuthReplay.max, ttlMs: 10 * MIN, now: nowMs });
+  /** DID-auth with replay protection: each token (jti) is accepted once within its (at most 5-minute) life. */
   async function didAuth(token: string, aud: string) {
     let did: string;
     try { did = await C.verifyDidAuth(token, aud, now()); }
@@ -280,12 +348,14 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       const code = (e as C.ProtocolError).code;
       throw code?.startsWith('didauth.') ? e : new C.ProtocolError('didauth.invalid', (e as Error).message);
     }
-    const { jti, exp } = C.peekJwt<{ jti?: string; exp?: number }>(token, 'didauth').payload;
-    if (!jti) throw new C.ProtocolError('didauth.no_jti');
-    const t = now().getTime();
-    for (const [k, e] of seenAuth) if (e * 1000 < t) seenAuth.delete(k);
-    if (seenAuth.has(jti)) throw new C.ProtocolError('didauth.replayed', 'This sign-in token was already used');
-    seenAuth.set(jti, exp ?? 0);
+    const { jti, exp } = C.peekJwt<{ jti: string; exp: number }>(token, 'didauth').payload; // both checked by verifyDidAuth
+    const key = `${did}|${jti}`;
+    if (seenAuth.has(key)) throw new C.ProtocolError('didauth.replayed', 'This sign-in token was already used');
+    // Remember the token until it can no longer pass verification (exp plus the verifier's clock tolerance).
+    // When the replay cache is full of live tokens, refuse rather than forget one: forgetting would allow a replay.
+    seenAuth.sweep();
+    if (seenAuth.size >= LIMITS.didAuthReplay.max) throw new C.ProtocolError('rate.limited', 'Too many sign-ins right now; try again in a minute');
+    seenAuth.set(key, true, Math.max(1000, exp * 1000 + 61_000 - nowMs()));
     return did;
   }
   /** Public views never carry raw Aadhaar data: photos dropped, text masked, age-band booleans kept. */
@@ -300,19 +370,24 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('Referrer-Policy', 'no-referrer');
     c.header('X-Frame-Options', 'DENY');
-    c.header('Permissions-Policy', 'geolocation=(), microphone=(self), camera=(self)');
-    c.header('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    c.header('Permissions-Policy', 'geolocation=(), microphone=(self), camera=(self), payment=(), usb=(), interest-cohort=()');
+    c.header('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    c.header('Cross-Origin-Opener-Policy', 'same-origin');
+    c.header('Cross-Origin-Resource-Policy', 'same-origin');
+    c.header('X-Permitted-Cross-Domain-Policies', 'none');
+    c.header('Origin-Agent-Cluster', '?1');
+    if (policy.publicOrigin?.startsWith('https:')) c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    // API answers carry personal data and one-time codes: never cache them (the status list sets its own policy).
+    if (c.req.path.startsWith('/api/') && !c.res.headers.has('cache-control')) c.header('Cache-Control', 'no-store');
   });
-  const buckets = new Map<string, { n: number; reset: number }>();
-  const limit = (scope: string, max: number) => async (c: Context, next: Next) => {
-    if (opts.rateLimit === false) return next();
-    // Behind a reverse proxy set TRUST_PROXY=1 so limits apply per real client (first X-Forwarded-For hop).
-    const fwd = process.env.TRUST_PROXY === '1' ? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() : undefined;
-    const ip = fwd || ((c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? 'local');
-    const k = `${scope}|${ip}`, t = Date.now();
-    const b = buckets.get(k);
-    if (!b || b.reset < t) { if (buckets.size > 10_000) buckets.clear(); buckets.set(k, { n: 1, reset: t + 60_000 }); return next(); }
-    if (++b.n > max) { c.header('Retry-After', String(Math.ceil((b.reset - t) / 1000))); return c.json({ error: 'rate.limited', message: 'Too many requests; try again in a minute' }, 429); }
+  const limiter = new RateLimiter();
+  const limit = (scope: string, max: number, methods?: string[]) => async (c: Context, next: Next) => {
+    if (opts.rateLimit === false || (methods && !methods.includes(c.req.method))) return next();
+    // Behind N reverse proxies set TRUST_PROXY=N: the client is N hops from the right of X-Forwarded-For.
+    const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
+    const ip = clientAddress(c.req.header('x-forwarded-for'), socket ?? 'local', trustProxy);
+    const wait = limiter.hit(`${scope}|${ip}`, max);
+    if (wait) { c.header('Retry-After', String(wait)); return c.json({ error: 'rate.limited', message: 'Too many requests; try again in a minute' }, 429); }
     return next();
   };
   app.use('/api/*', bodyLimit({ maxSize: 256 * 1024, onError: (c) => {
@@ -322,17 +397,26 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   } }));
   // CSRF hardening: every API POST must declare a JSON body. Browsers cannot send application/json cross-site
   // without a CORS preflight (which this server never grants), so forms and text/plain beacons are refused here.
+  // Browsers also say where a request comes from (Sec-Fetch-Site, Origin): anything but this origin is refused.
   app.use('/api/*', async (c, next) => {
     if (c.req.method !== 'POST') return next();
+    const site = c.req.header('sec-fetch-site');
+    const origin = c.req.header('origin');
+    if ((site && site !== 'same-origin' && site !== 'none') || (origin && origin !== 'null' && !policy.sameOrigin(origin, c.req.url)) || origin === 'null') {
+      return c.json({ error: 'request.cross_site', message: 'Cross-site requests are not accepted' }, 403);
+    }
     const ct = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
     if (ct !== 'application/json') return c.json({ error: 'request.content_type', message: 'Send the body as application/json' }, 415);
     return next();
   });
   app.use('/api/*', limit('all', 1200));
   for (const p of ['/api/recovery', '/api/recovery/*', '/api/issuers/uidai/*', '/api/demo/*', '/api/ovse/*/reader-cert', '/api/ovse/ovse:jhunjhunu-medical-board/attest']) app.use(p, limit('sensitive', 60));
+  // Endpoints that make the server keep something (a session, a drop, a log entry, an ask): a tighter budget.
+  for (const p of ['/api/ovse/*/requests', '/api/scam/request', '/api/relay/drops', '/api/status/mandates', '/api/status/mandates/*', '/api/asks', '/api/asks/*', '/api/agent/*']) app.use(p, limit('create', 240, ['POST']));
   /** Simulator-only authority actions (civil registry, medical board, reader certs) are off when PRATINIDHI_DEMO=0. */
   const demoOnly = () => { if (!demo) throw new C.ProtocolError('demo.disabled', 'Simulated authority endpoint disabled (PRATINIDHI_DEMO=0)'); };
-  const baseOf = (url: string) => new URL(url).origin;
+  /** Origin for every URL the server signs: PUBLIC_ORIGIN, or the request's Host after the allowlist check. */
+  const base = (c: Context) => policy.base(c.req.url);
   // One error shape for every failure: { error: <dotted.code>, message, fields? }, with an HTTP status derived from the code.
   app.onError((e, c) => {
     if (e instanceof z.ZodError) {
@@ -355,7 +439,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   };
 
   app.get('/api/health', (c) => c.json({ ok: true }));
-  app.get('/api/registry', (c) => c.json(registry));
+  app.get('/api/registry', (c) => c.json(registryFor(base(c))));
   app.get('/api/residents', (c) => c.json(RESIDENTS.map((r) => ({ id: r.id, name: r.ResidentName, name_local: r.LocalResidentName, uid: r.demoUid }))));
 
   // OID4VCI pre-authorised code flow (simulated face authentication precedes the offer).
@@ -368,26 +452,53 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
   });
   // Secure QR bridge: a resident scans the UIDAI-signed QR on their own e-Aadhaar / PVC card. The wallet verifies it
-  // on-device first; the issuer re-verifies against pinned anchors and checks the registered mobile, so a photocopy
-  // of someone else's card is not enough. Five wrong mobile numbers lock that QR.
+  // on-device first; the issuer re-verifies against pinned anchors and checks the mobile number typed in against the
+  // QR's mobile hash (five wrong numbers lock that QR). That hash is no secret: anyone holding a photocopy can
+  // brute-force the 10-digit number offline in seconds. So the issuer then sends a one-time code to that number,
+  // and only the person holding that SIM gets the credential.
   app.get('/api/issuers/uidai/secure-qr/anchors', (c) => c.json({ anchors: secureQr.anchors }));
-  app.post('/api/issuers/uidai/secure-qr/offer', async (c) => {
+  app.post('/api/issuers/uidai/secure-qr/otp', async (c) => {
     const { qr, mobile } = await body(c, z.object({ qr: z.string().max(8000), mobile: z.string().max(20) }));
     const d = await C.verifySecureQr(qr, secureQr.anchors);
     const ref = d.fields.referenceid ?? '';
-    if ((qrFails.get(ref) ?? 0) >= 5) throw new C.ProtocolError('secureqr.locked', 'Too many wrong mobile numbers for this QR');
+    if ((qrFails.get(ref) ?? 0) >= LIMITS.qrLockouts.failures) throw new C.ProtocolError('secureqr.locked', 'Too many wrong mobile numbers for this QR');
     if (!(await C.secureQrMatchesMobile(d, mobile))) {
       qrFails.set(ref, (qrFails.get(ref) ?? 0) + 1);
       throw new C.ProtocolError('secureqr.mobile_mismatch', 'Mobile number does not match the one registered with this Aadhaar');
     }
     qrFails.delete(ref);
-    const code = C.randomId(12);
+    // At most three codes per QR per 15 minutes: limits SMS cost and the guesses an attacker gets (3 × 3 per window).
+    const sent = qrSends.get(ref) ?? 0;
+    if (sent >= LIMITS.qrOtp.sendsPerWindow) throw new C.ProtocolError('secureqr.otp_throttled', 'Several codes were already sent for this QR; wait 15 minutes');
+    if (!opts.sms && !demo) throw new C.ProtocolError('secureqr.otp_unavailable', 'No SMS gateway is configured, so the mobile number cannot be confirmed');
+    qrSends.set(ref, sent + 1, sent ? (qrSends.expiresAt(ref) ?? nowMs() + LIMITS.qrOtp.windowMs) - nowMs() : undefined);
+    const id = C.randomId(16);
+    const code = sixDigitCode();
     const hash = C.toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', C.utf8(ref)))).slice(0, 16);
-    offers.set(code, {
-      code, issuer: 'uidai', claims: claimsFromSecureQr(d, now()), residentId: `sqr:${hash}`, assurance: 'substantial',
-      evidence: { type: 'aadhaar_secure_qr', signer: d.signer.name, simulated: d.signer.simulated, qr_generated_at: d.generatedAt, holder_check: 'registered_mobile' },
+    const digits = mobile.replace(/\D/g, '');
+    qrChallenges.set(id, {
+      id, ref, mac: await otpMac(id, code), attempts: 0, mobile: maskMobile(digits), claims: claimsFromSecureQr(d, now()), residentId: `sqr:${hash}`,
+      evidence: { type: 'aadhaar_secure_qr', signer: d.signer.name, simulated: d.signer.simulated, qr_generated_at: d.generatedAt, holder_check: 'registered_mobile_otp' },
     });
-    return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': code } } });
+    const text = `${code} is your code to add your Aadhaar card to Pratinidhi. It expires in 5 minutes. Never share it with anyone.`;
+    if (opts.sms) await opts.sms(digits, text);
+    return c.json({ challenge: id, sent_to: maskMobile(digits), expires_in: LIMITS.qrOtp.ttlMs / 1000, ...(opts.sms ? {} : { simulated_sms: { to: maskMobile(digits), text, code } }) });
+  });
+  app.post('/api/issuers/uidai/secure-qr/offer', async (c) => {
+    const { challenge, code } = await body(c, z.object({ challenge: z.string().max(40), code: z.string().max(12) }));
+    const ch = qrChallenges.get(challenge);
+    if (!ch) throw new C.ProtocolError('secureqr.otp_expired', 'This code has expired; ask for a new one');
+    ch.attempts += 1;
+    if (ch.attempts > LIMITS.qrOtp.attempts) { qrChallenges.delete(challenge); throw new C.ProtocolError('secureqr.otp_locked', 'Too many wrong codes; ask for a new one'); }
+    if (!sameBytes(await otpMac(challenge, code.trim()), ch.mac)) {
+      const left = LIMITS.qrOtp.attempts - ch.attempts;
+      if (!left) qrChallenges.delete(challenge);
+      throw new C.ProtocolError('secureqr.otp_mismatch', left ? `Wrong code; ${left} ${left === 1 ? 'try' : 'tries'} left` : 'Wrong code; ask for a new one');
+    }
+    qrChallenges.delete(challenge);
+    const offerCode = C.randomId(12);
+    offers.set(offerCode, { code: offerCode, issuer: 'uidai', claims: ch.claims, residentId: ch.residentId, assurance: 'substantial', evidence: ch.evidence });
+    return c.json({ credential_issuer: C.SIM_ISSUERS.UIDAI, grants: { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': offerCode } } });
   });
   /** Simulator only: a demo resident's Secure QR, signed by the labelled demo signer. */
   app.get('/api/demo/secure-qr/:residentId', async (c) => {
@@ -409,6 +520,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const { code } = await body(c, z.object({ code: z.string().max(64) }));
     const o = offers.get(code);
     if (!o || o.used) throw new C.ProtocolError('issuer.code_invalid', 'Offer code invalid or already used');
+    offers.delete(code); // single use: an offer code buys exactly one access token
     o.used = true; o.token = C.randomId(24); o.nonce = C.randomId(12);
     tokens.set(o.token, o);
     return c.json({ access_token: o.token, token_type: 'Bearer', expires_in: 300, c_nonce: o.nonce, credential_issuer: o.issuer === 'uidai' ? C.SIM_ISSUERS.UIDAI : C.SIM_ISSUERS.NHA });
@@ -421,6 +533,9 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     // Batch issuance (OID4VCI `proofs`): one copy per holder key, each with its own id, status index and salts,
     // so the wallet can show a different copy to every verifier (unlinkable, like stealth addresses).
     const { proofs } = await body(c, z.object({ proofs: z.object({ jwt: z.array(z.string().max(4000)).min(1).max(6) }) }));
+    // Every copy takes a random slot in the status list. Fail closed well before it is full: a full list would make the
+    // random slot search spin forever (a production issuer rolls over to a new list URI instead).
+    if (issued.size + proofs.jwt.length > C.STATUS_LIST_SIZE * LIMITS.statusListFill) throw new C.ProtocolError('issuer.capacity', 'The issuer cannot take more credentials on this status list');
     const iss = o.issuer === 'uidai' ? C.SIM_ISSUERS.UIDAI : C.SIM_ISSUERS.NHA;
     const k = o.issuer === 'uidai' ? keys.uidai : keys.nha;
     const holderKeys: C.JWK[] = [];
@@ -439,7 +554,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       issued.set(idx, { active: true, residentId: o.residentId, holderTp: await C.thumbprint(holderJwk) });
       const { token: credential } = await C.issueSdJwt({
         key: k.privateKey, kid: k.kid,
-        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${baseOf(c.req.url)}/api/issuers/status` } }, ...(o.evidence ? { evidence: [o.evidence] } : {}), ...(o.issuer === 'uidai' ? { assurance: o.assurance ?? 'high' } : {}) },
+        payload: { iss, vct: o.issuer === 'uidai' ? A : P, id: `urn:uuid:${crypto.randomUUID()}`, cnf: { jwk: holderJwk }, status: { status_list: { idx, uri: `${base(c)}/api/issuers/status` } }, ...(o.evidence ? { evidence: [o.evidence] } : {}), ...(o.issuer === 'uidai' ? { assurance: o.assurance ?? 'high' } : {}) },
         sdClaims: o.claims, now: now(), ttlSeconds: 365 * 86400,
       });
       credentials.push({ credential });
@@ -450,7 +565,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   // OVSE verifier backends
   app.post('/api/ovse/:id/requests', async (c) => {
     const b = await body(c, z.object({ purpose: z.string().max(60), claimSets: z.array(z.array(z.string().max(40)).max(12)).min(1).max(4), withPmjay: z.boolean().optional() }));
-    return c.json(await createSession(c.req.param('id'), b.purpose, b.claimSets, !!b.withPmjay, baseOf(c.req.url)));
+    return c.json(await createSession(c.req.param('id'), b.purpose, b.claimSets, !!b.withPmjay, base(c)));
   });
   app.get('/api/ovse/requests/:rid/object', (c) => {
     const s = sessions.get(c.req.param('rid'));
@@ -474,13 +589,13 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const id = C.randomId(9);
     const { jwt, request } = await C.createRequestObject({
       key: keys.scam.privateKey, embedJwk: keys.scam.publicJwk, clientId: 'aadhaar-kyc-update-kendra.in', clientName: 'Aadhaar KYC Update Kendra',
-      responseUri: `${baseOf(c.req.url)}/api/ovse/requests/${id}/response`,
+      responseUri: `${base(c)}/api/ovse/requests/${id}/response`,
       dcql: { credentials: [C.claimsQuery('aadhaar', A, [['ResidentName', 'Dob', 'Address', 'MaskedUID', 'ResidentImage']])] },
       purpose: { code: 'kyc.update', text_en: 'URGENT: Your Aadhaar will be suspended within 24 hours. Verify immediately to avoid police action.', text_hi: 'तुरंत: 24 घंटे में आपका आधार निलंबित हो जाएगा। पुलिस कार्रवाई से बचने के लिए अभी सत्यापित करें।' },
       now: now(),
     });
-    sessions.set(id, { id, ovse: 'scam', jwt, request, status: 'pending', createdAt: Date.now() });
-    return c.json({ id, request_uri: `${baseOf(c.req.url)}/api/ovse/requests/${id}/object` });
+    sessions.set(id, { id, ovse: 'scam', jwt, request, status: 'pending', createdAt: nowMs() });
+    return c.json({ id, request_uri: `${base(c)}/api/ovse/requests/${id}/object` });
   });
 
   // Mandate status registry + transparency log
@@ -488,6 +603,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const { jwt } = await body(c, z.object({ jwt: z.string().max(20000) }));
     const payload = await C.verifyMandateJwt(jwt, now());
     if (mandates.has(payload.jti)) throw new C.ProtocolError('status.duplicate');
+    if (mandates.size >= LIMITS.mandates.max) pruneMandates();
+    if (mandates.size >= LIMITS.mandates.max) throw new C.ProtocolError('status.registry_full', 'The mandate registry is full; try again later');
     if (payload.parent) {
       const chain = [...chainOf(payload.parent).map((m) => m.jwt), jwt];
       const root = chain[0] ? C.decodeMandate(chain[0]) : null;
@@ -502,9 +619,10 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       throw new C.ProtocolError('status.agent_mislabelled', 'This delegate is a registered AI agent');
     }
     mandates.set(payload.jti, { jwt, payload, revoked: false, uses: 0, consumed: new Set(), registeredAt: now().getTime() });
+    if (payload.caveats.activation) activationPrincipals.add(payload.principal);
     const index = await log('mandate.registered', payload.jti);
-    const leaves = logLeaves.slice();
-    return c.json({ jti: payload.jti, log_index: index, inclusion_proof: await C.inclusionProof(index, leaves), leaf: C.b64u.encode(leaves[index]!), ...(await treeHead()) });
+    const head = await treeHead();
+    return c.json({ jti: payload.jti, log_index: index, inclusion_proof: await tlog.inclusionProof(index, head.tree_size), leaf: C.b64u.encode(tlog.leaf(index)), ...head });
   });
   app.post('/api/status/mandates/revoke', async (c) => {
     const { jwt } = await body(c, z.object({ jwt: z.string().max(4000) }));
@@ -527,17 +645,35 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     return c.json({ jti: m.payload.jti, revoked: chain.some((x) => x.revoked), uses: m.uses, max_uses: m.payload.caveats.max_uses, exp: m.payload.exp, dormant: chain.map(isDormant).some((d) => d === true) ? true : chain.some((x) => x.payload.caveats.activation) ? false : undefined });
   });
   app.get('/api/status/log', async (c) => c.json({ ...(await treeHead()), events: logEvents.slice(-50).reverse() }));
+  // Proofs anyone can check against a signed tree head: that an entry is in the log (inclusion), and that today's
+  // log extends the one seen earlier (consistency), so the registry cannot quietly rewrite or drop history.
+  const intParam = (v: string | undefined, name: string) => {
+    if (v === undefined || !/^\d{1,12}$/.test(v)) throw new C.ProtocolError('log.range_invalid', `Query parameter ${name} must be a non-negative integer`);
+    return Number(v);
+  };
+  app.get('/api/status/log/proof', async (c) => {
+    const index = intParam(c.req.query('index'), 'index');
+    const size = c.req.query('size') === undefined ? tlog.size : intParam(c.req.query('size'), 'size');
+    if (size > tlog.size || index >= size) throw new C.ProtocolError('log.range_invalid', `Need index < size ≤ ${tlog.size}`);
+    return c.json({ index, tree_size: size, leaf: C.b64u.encode(tlog.leaf(index)), inclusion_proof: await tlog.inclusionProof(index, size), root_hash: await tlog.root(size) });
+  });
+  app.get('/api/status/log/consistency', async (c) => {
+    const from = intParam(c.req.query('from'), 'from');
+    const to = c.req.query('to') === undefined ? tlog.size : intParam(c.req.query('to'), 'to');
+    if (from < 1 || from > to || to > tlog.size) throw new C.ProtocolError('log.range_invalid', `Need 1 ≤ from ≤ to ≤ ${tlog.size}`);
+    return c.json({ from, to, consistency_proof: await tlog.consistencyProof(from, to), from_root: await tlog.root(from), to_root: await tlog.root(to), ...(to === tlog.size ? { sth: (await treeHead()).sth } : {}) });
+  });
 
   // Relay (ciphertext only) + inbox (DID-authenticated)
   app.post('/api/relay/drops', async (c) => {
     const { ciphertext } = await body(c, z.object({ ciphertext: z.string().max(600_000) }));
     const id = C.randomId(12);
-    drops.set(id, { ciphertext, exp: Date.now() + 24 * 3600_000 });
+    drops.set(id, { ciphertext }); // expires after a day; the relay keeps at most 64 MiB, oldest drops go first
     return c.json({ id });
   });
   app.get('/api/relay/drops/:id', (c) => {
     const d = drops.get(c.req.param('id'));
-    return d && d.exp > Date.now() ? c.json({ ciphertext: d.ciphertext }) : c.json({ error: 'drop.unknown', message: 'Not found' }, 404);
+    return d ? c.json({ ciphertext: d.ciphertext }) : c.json({ error: 'drop.unknown', message: 'Not found' }, 404);
   });
   app.get('/api/inbox', async (c) => {
     const did = await didAuth(c.req.query('auth') ?? '', 'pratinidhi:inbox');
@@ -549,7 +685,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   app.post('/api/status/heartbeat', async (c) => {
     const { auth } = await body(c, z.object({ auth: z.string().max(4000) }));
     const did = await didAuth(auth, 'pratinidhi:heartbeat');
-    lastSeen.set(did, now().getTime());
+    if (activationPrincipals.has(did)) lastSeen.set(did, now().getTime());
     return c.json({ ok: true, at: now().toISOString() });
   });
   async function activate(jti: string, attestation: string) {
@@ -606,7 +742,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       label = m.payload.label;
     }
     const id = C.randomId(9);
-    asks.set(id, { id, kind: b.kind, rid: b.rid, mandate: b.mandate, to, from, answers: {}, createdAt: Date.now() });
+    asks.set(id, { id, kind: b.kind, rid: b.rid, mandate: b.mandate, to, from, answers: {}, createdAt: nowMs() });
     const reg = ovses.find((o) => o.id === s.ovse);
     const fromName = [...mandates.values()].find((m) => m.payload.sub === from)?.payload.delegate.name ?? 'A family member';
     for (const d of to) notify(d, `${b.kind}.requested`, { ask: id, from: fromName, verifier: reg?.name, verifier_hi: reg?.name_hi, purpose: s.request.purpose, client_id: s.request.client_id, nonce: s.request.nonce, mandate: b.mandate, label });
@@ -616,12 +752,18 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const a = asks.get(c.req.param('id'));
     if (!a) throw new C.ProtocolError('ask.unknown');
     const { token } = await body(c, z.object({ token: z.string().max(4000) }));
-    const s = sessions.get(a.rid)!;
+    const s = sessions.get(a.rid);
+    if (!s) throw new C.ProtocolError('session.unknown', 'The request this ask was about has expired');
     // Check the answer now so the asker gets a clear error; the verifier checks again independently.
     const iss = a.kind === 'cosign' ? C.peekJwt<{ iss: string }>(token, 'approval').payload.iss : a.to[0]!;
-    if (!a.to.includes(iss)) throw new C.ProtocolError('ask.not_addressed');
+    if (typeof iss !== 'string' || !a.to.includes(iss)) throw new C.ProtocolError('ask.not_addressed');
     if (a.kind === 'cosign') {
-      await C.verifyJwt(token, C.jwkFromDid(iss), { typ: C.APPROVAL_TYP, now: now(), errorPrefix: 'approval' });
+      const { payload } = await C.verifyJwt<{ aud?: string; nonce?: string; mandate?: string; purpose?: string }>(token, C.jwkFromDid(iss), { typ: C.APPROVAL_TYP, now: now(), errorPrefix: 'approval' });
+      // An approval is for one use: this verifier, this request, this letter, this purpose. One signed for anything
+      // else is not stored (it would otherwise sit in the asker's inbox looking like consent).
+      if (payload.aud !== s.request.client_id || payload.nonce !== s.request.nonce || payload.mandate !== a.mandate || payload.purpose !== s.request.purpose.code) {
+        throw new C.ProtocolError('ask.answer_mismatch', 'This approval was signed for a different request');
+      }
     } else {
       // Presence must be signed by the key the Aadhaar VC is bound to: verified against the root's issuer key.
       await C.verifyPresence(token, C.jwkFromDid(iss), s.request.client_id, s.request.nonce, now());
@@ -658,7 +800,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
 
   // ---------------------------------------------------------------- Token Status List
   app.get('/api/issuers/status', async (c) => {
-    const jwt = await C.signStatusList({ key: keys.uidai.privateKey, kid: keys.uidai.kid, uri: `${baseOf(c.req.url)}/api/issuers/status`, bits: statusBits, now: now(), ttlSeconds: STATUS_TTL_S });
+    const jwt = await C.signStatusList({ key: keys.uidai.privateKey, kid: keys.uidai.kid, uri: `${base(c)}/api/issuers/status`, bits: statusBits, now: now(), ttlSeconds: STATUS_TTL_S });
     return c.body(jwt, 200, { 'content-type': 'application/statuslist+jwt', 'cache-control': 'no-cache' });
   });
 
@@ -690,7 +832,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     const newDid = await didAuth(auth, 'pratinidhi:recovery');
     const g = activeGuardians(residentId);
     if (!g) throw new C.ProtocolError('recovery.no_guardians', 'No guardians were set up for this Aadhaar; visit an enrolment centre');
-    const r: Recovery = { id: C.randomId(16), residentId, holder: g.set.iss, newDid, newTp: await C.thumbprint(C.jwkFromDid(newDid)), approvals: [], status: 'pending', createdAt: Date.now() };
+    const r: Recovery = { id: C.randomId(16), residentId, holder: g.set.iss, newDid, newTp: await C.thumbprint(C.jwkFromDid(newDid)), approvals: [], status: 'pending', createdAt: nowMs() };
     recoveries.set(r.id, r);
     const name = RESIDENTS.find((x) => x.id === residentId)?.ResidentName ?? residentId;
     for (const gd of g.set.guardians) notify(gd, 'recovery.requested', { rid: r.id, holder: r.holder, name, new_key: r.newTp, new_key_short: r.newTp.slice(0, 8) });
@@ -715,7 +857,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     for (const [idx, v] of issued) if (v.residentId === r.residentId) n += deactivate(idx);
     const res = RESIDENTS.find((x) => x.id === r.residentId)!;
     const code = C.randomId(12);
-    offers.set(code, { code, issuer: 'uidai', claims: res.claims(now()), residentId: res.id, bindTp: r.newTp });
+    offers.set(code, { code, issuer: 'uidai', claims: res.claims(now()), residentId: res.id, bindTp: r.newTp }, LIMITS.offers.recoveryTtlMs);
     Object.assign(r, { status: 'approved', offer: code, deactivated: n });
     guardianSets.delete(r.residentId); // the old holder key is gone: the new phone sets guardians again
     notify(r.holder, 'recovery.completed', { rid: r.id });
@@ -763,6 +905,7 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     // `from` is unsigned JSON: bind it to the signed chain so only the real grantor can instruct the agent.
     bundle.from = { ...bundle.from, did: last.iss };
     agentState.bundles.push(bundle);
+    if (agentState.bundles.length > LIMITS.agentBundles) agentState.bundles.splice(0, agentState.bundles.length - LIMITS.agentBundles);
     drops.delete(dropId);
     return c.json({ accepted: last.jti, label: last.label });
   });
@@ -771,8 +914,9 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     // Only a person who handed the agent a permission letter may instruct it, and only to use their letters.
     const principal = await didAuth(auth, 'pratinidhi:agent');
     if (!agentState.bundles.some((b) => b.from.did === principal)) throw new C.ProtocolError('agent.not_authorised', 'You have not given Sahayak any permission letter');
-    const task = await runAgentTask(instruction, baseOf(c.req.url), principal);
+    const task = await runAgentTask(instruction, base(c), principal);
     agentState.tasks.push(task);
+    if (agentState.tasks.length > LIMITS.agentTasks) agentState.tasks.splice(0, agentState.tasks.length - LIMITS.agentTasks);
     return c.json(task);
   });
 
@@ -809,7 +953,8 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
     trace.push({ step: 'Receive verification request', detail: `Signed OID4VP request from ${ovse.name}`, ok: true });
     const held = bundle.credentials.map((cr, i) => ({ id: String(i), vct: cr.vct, sdJwt: cr.sdJwt }));
     const { trust } = await C.inspectRequestObject(s.jwt, async (id) => ovses.find((o) => o.id === id)?.jwk ?? null, now());
-    const a = await C.assessRequest({ request: s.request, trust, registration: ovse, held, mandateScope: mandate.scope, now: now() });
+    const reg = registryFor(base);
+    const a = await C.assessRequest({ request: s.request, trust, registration: reg.ovses.find((o) => o.id === ovse.id) ?? null, held, mandateScope: mandate.scope, registry: reg, now: now() });
     trace.push({ step: 'Kavach check against my mandate', detail: `${a.verdict.toUpperCase()}: ${a.findings.map((f) => C.explainFinding(f, 'en')).join(' ') || 'Request is within the permission letter.'}`, ok: a.canShare });
     if (!a.canShare) { s.status = 'rejected'; return { instruction, ok: false, trace }; }
     const vp = await C.buildVpToken({
@@ -828,13 +973,16 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
   // Short-lived state (verifier sessions, tokens, relay drops, asks, the agent's custody) is not.
   const stateFile = join(opts.dataDir, 'state.json');
   const snapshot = () => JSON.stringify({
-    v: 1,
+    v: 2,
     statusBits: C.b64u.encode(statusBits),
     issued: [...issued],
     mandates: [...mandates].map(([k, m]) => [k, { ...m, consumed: [...m.consumed] }]),
-    log: { leaves: logLeaves.map((l) => C.b64u.encode(l)), events: logEvents },
-    lastSeen: [...lastSeen], guardianSets: [...guardianSets], recoveries: [...recoveries],
-    inbox: [...inbox], offers: [...offers].filter(([, o]) => !o.used), qrFails: [...qrFails],
+    log: { leaves: tlog.leaves().map((l) => C.b64u.encode(l)), events: logEvents },
+    lastSeen: [...lastSeen], guardianSets: [...guardianSets],
+    recoveries: recoveries.live().map(([k, v]) => [k, v, recoveries.expiresAt(k)]),
+    inbox: inbox.live().map(([k, v]) => [k, v, inbox.expiresAt(k)]),
+    offers: offers.live().filter(([, o]) => !o.used).map(([k, v]) => [k, v, offers.expiresAt(k)]),
+    qrFails: qrFails.live().map(([k, v]) => [k, v, qrFails.expiresAt(k)]),
   });
   let saving: Promise<void> | null = null, dirty = false;
   async function flush() {
@@ -855,20 +1003,43 @@ export async function createApp(opts: { dataDir: string; now?: () => Date; demo?
       const j = JSON.parse(await readFile(stateFile, 'utf8'));
       statusBits.set(C.b64u.decode(j.statusBits));
       for (const [k, v] of j.issued) issued.set(k, v);
-      for (const [k, m] of j.mandates) mandates.set(k, { ...m, consumed: new Set(m.consumed) });
-      logLeaves.push(...j.log.leaves.map((l: string) => C.b64u.decode(l))); logEvents.push(...j.log.events);
+      for (const [k, m] of j.mandates) {
+        mandates.set(k, { ...m, consumed: new Set(m.consumed) });
+        if (m.payload.caveats?.activation) activationPrincipals.add(m.payload.principal);
+      }
+      for (const l of j.log.leaves as string[]) await tlog.append(C.b64u.decode(l));
+      logEvents.push(...(j.log.events as typeof logEvents).slice(-LIMITS.logEventsShown));
       for (const [k, v] of j.lastSeen) lastSeen.set(k, v);
       for (const [k, v] of j.guardianSets) guardianSets.set(k, v);
-      for (const [k, v] of j.recoveries) recoveries.set(k, v);
-      for (const [k, v] of j.inbox) inbox.set(k, v);
-      for (const [k, v] of j.offers) offers.set(k, v);
-      for (const [k, v] of j.qrFails ?? []) qrFails.set(k, v);
+      // v1 files have no expiry: those entries get a fresh default lifetime.
+      const ttl = (exp: unknown) => (typeof exp === 'number' ? exp - nowMs() : undefined);
+      const restore = <V>(m: BoundedMap<string, V>, rows: Array<[string, V, number?]> | undefined) => {
+        for (const [k, v, exp] of rows ?? []) { const t = ttl(exp); if (t === undefined || t > 0) m.set(k, v, t); }
+      };
+      restore(recoveries, j.recoveries);
+      restore(inbox, j.inbox);
+      restore(offers, j.offers);
+      restore(qrFails, j.qrFails);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not read ${stateFile}: ${(e as Error).message}`);
     }
   }
   const root = new Hono();
-  root.use('*', async (c, next) => { await next(); if (c.req.method !== 'GET') await flush(); });
+  // Host allowlist first (Host-header injection, DNS rebinding). /api/health stays open for container health checks.
+  root.use('*', async (c, next) => {
+    if (c.req.path !== '/api/health' && !policy.allowed(new URL(c.req.url).host)) {
+      return c.json({ error: 'request.host_not_allowed', message: 'Unknown host name. Set PUBLIC_ORIGIN (or ALLOWED_HOSTS) to the name this server is reached by.' }, 421);
+    }
+    return next();
+  });
+  root.use('*', async (c, next) => { await next(); if (c.req.method !== 'GET' && c.req.method !== 'HEAD') await flush(); });
+  root.get('/.well-known/security.txt', (c) => c.text([
+    'Contact: https://github.com/victrvondoom/id-aathar/security/advisories/new',
+    `Expires: ${new Date(Date.UTC(new Date().getUTCFullYear() + 1, 0, 1)).toISOString()}`,
+    'Policy: https://github.com/victrvondoom/id-aathar/blob/main/SECURITY.md',
+    'Preferred-Languages: en, hi',
+    '',
+  ].join('\n'), 200, { 'cache-control': 'max-age=86400', 'x-content-type-options': 'nosniff' }));
   root.route('/', app);
   // Unknown API paths answer in the API's own JSON shape (never the SPA's index.html): 405 + Allow when the path
   // exists under another method, else 404.

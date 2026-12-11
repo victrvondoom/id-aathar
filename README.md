@@ -10,8 +10,8 @@
 |---|---|---|
 | **1. Permission letters** | Kamla, 76, in Jhunjhunu lets her son Ravi in Bengaluru, or an AI agent he picks, book her cataract appointment. The hospital sees only her name, "age above 75" and her Ayushman ID. She cancels the whole chain with one tap. | `/wallet/kamla` → `/wallet/ravi` → `/agent` → `/ovse` |
 | **2. Raksha (protection)** | A ₹80,000 withdrawal needs two family members; a pension needs Kamla's own fresh proof of life; a sleeping letter wakes only on a medical board certificate; a registered death stops everything. | `/raksha` |
-| **3. Stolen phone, no signal** | Kamla's guardians move her Aadhaar to a new phone; the offline ration shop refuses the thief's phone and serves Kamla, QR to QR. Then 11 real attacks are run live. | `/shop`, `/attacks` |
-| **4. Real Aadhaar in** | Meena scans the UIDAI-signed Secure QR on her own Aadhaar card. Her phone checks the signature offline, she confirms her registered mobile, and her Aadhaar VC appears. A bank asks for more: one face check upgrades it. | `/wallet/meena`, `/raksha` |
+| **3. Stolen phone, no signal** | Kamla's guardians move her Aadhaar to a new phone; the offline ration shop refuses the thief's phone and serves Kamla, QR to QR. Then 21 real attacks are run live. | `/shop`, `/attacks` |
+| **4. Real Aadhaar in** | Meena scans the UIDAI-signed Secure QR on her own Aadhaar card. Her phone checks the signature offline, she confirms her registered mobile with a one-time code, and her Aadhaar VC appears. A bank asks for more: one face check upgrades it. | `/wallet/meena`, `/raksha` |
 
 ## Blockchain ideas, adapted to Aadhaar
 
@@ -21,9 +21,9 @@
 | UCAN attenuation | Redelegation can only narrow; enforced at issue and checked by every verifier |
 | Nullifier sets | Each presentation digest is consumed once per link: no replay, no overuse |
 | revoke.cash | "Permissions you gave": revoking cascades to every descendant |
-| Blockaid transaction simulation | **Kavach**: a pre-share check that catches unregistered verifiers, scare language, over-asking and too-weak cards (EN/HI, voice) |
+| Blockaid transaction simulation | **Kavach**: a pre-share check that catches unregistered and lookalike verifiers, answers sent to an unregistered address, scare language even when disguised (homoglyphs, invisible characters, leetspeak), over-asking and too-weak cards (EN/HI, voice) |
 | ERC-8004 agent registry | Registered AI agents only; unregistered agents are rejected |
-| Certificate Transparency | RFC 6962 Merkle log of grant / use / revoke events, with inclusion proofs |
+| Certificate Transparency | RFC 6962/9162 Merkle log of grant / use / revoke events: signed tree heads, inclusion **and consistency** proofs, O(log n) appends |
 | EAS attestations | Verifier-signed DPDP consent receipts in the principal's inbox |
 | Safe multisig (M-of-N) | **Raksha co-sign**: a high-value withdrawal needs the nominee *and* a second family member to approve that exact request |
 | Dead-man switch | **Incapacity switch**: a dormant mandate wakes on a District Medical Board certificate (MHCA 2017) or after N days without heartbeats |
@@ -34,20 +34,20 @@
 | mDL reader auth (ISO 18013-5) | **Offline QR counter**: a certified reader key signs the request QR; the wallet answers with a compressed vp_token QR; revocation is checked from a cached list that fails closed when stale |
 | Bridging a signed asset | **Secure QR → VC**: the UIDAI-signed QR already printed on Aadhaar cards becomes a holder-bound Aadhaar VC |
 | Tiered KYC limits | **Assurance levels**: each VC says how its holder was checked; a bank can demand the higher level |
-| Audit contests | **Attack console**: 11 attacks, each run after its honest twin; the same suite is a unit test |
+| Audit contests | **Attack console**: 21 attacks, each run after its honest twin; the same suite is a unit test and a CI gate |
 
 ## Story 4 in detail: Secure QR → VC, with assurance levels
 
 **On the phone first.** The wallet decodes UIDAI's Secure QR (decimal → gzip → 0xFF-separated fields → photo → mobile/email hashes → 256-byte RSA signature) and checks the SHA256withRSA signature in the browser before anything is sent. Input: camera, a photo or e-Aadhaar screenshot, or the pasted digits.
 
-**A photocopy is not enough.** The issuer verifies again against pinned trust anchors (never a key carried in the QR) and requires the registered mobile number, checked against UIDAI's iterated-SHA-256 hash inside the QR. Five wrong numbers lock that QR, and the lock survives restarts.
+**A photocopy is not enough.** The issuer verifies again against pinned trust anchors (never a key carried in the QR) and requires the registered mobile number, checked against UIDAI's iterated-SHA-256 hash inside the QR. That hash alone proves little: with the last 4 digits printed in the QR, the rest can be brute-forced from a photocopy in about a second ([measured](docs/BENCHMARKS.md#why-the-secure-qr-import-now-needs-a-one-time-code)). So the issuer then sends a **6-digit one-time code** to that number (3 tries, 5-minute expiry, at most 3 codes per QR per 15 minutes). Five wrong numbers lock that QR, and the lock survives restarts. Without an SMS gateway, demo mode shows the code as a simulated SMS on screen and production mode refuses.
 
 **Honest provenance and assurance.**
 
 | How the VC was obtained | `assurance` | `evidence[0].type` |
 |---|---|---|
 | Face authentication (simulated), or guardian recovery | `high` | `face_auth` |
-| Aadhaar Secure QR + registered mobile | `substantial` | `aadhaar_secure_qr` |
+| Aadhaar Secure QR + registered mobile + one-time code | `substantial` | `aadhaar_secure_qr` |
 
 A verifier puts `purpose.min_assurance` in its signed request. In the demo, the bank's account opening (`banking.document_collection`) and high-value withdrawals (`banking.high_value_withdrawal`) require `high`; the hospital, pension office, NHA enrolment and ration shop accept either. If the card is too weak, Kavach says so before anything is shared, hides *Share*, and offers **Upgrade with face check**; a weaker card sent anyway is refused with `vp.assurance_insufficient`.
 
@@ -62,14 +62,14 @@ npm ci
 npm run build && npm start
 ```
 
-Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxied to :8787). A `Dockerfile` (non-root, with a health check) is included.
+Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxied to :8787). A `Dockerfile` (non-root, read-only app files, health check, graceful shutdown) is included; set `PUBLIC_ORIGIN` when it is reachable from anywhere but localhost.
 
 ### Demo walkthrough
 
 1. **Permission letters.** Home → Kamla's wallet: *Verify face & download* → check Ayushman eligibility → give Ravi a permission letter → Ravi's wallet: open the link, let Sahayak AI book → Agent console: run the task → Hospital desk: see the chain of trust → back to Kamla: notification, revoke. Also try *Simulate scam request* on the home page.
 2. **Raksha.** `/raksha`: create each desk's request and open it in the named wallet (co-signed withdrawal, proof of life, nominee ration, collusion test), then the medical board and death registration.
-3. **Stolen phone.** In Kamla's wallet, make Ravi and Meena her guardians. In a second browser profile, open Kamla's wallet and choose *Lost your old phone? Recover with family*; Ravi and Meena approve from their inboxes. `/shop` syncs, goes offline, refuses the old phone and serves the new one. Finish on `/attacks` → **Run all 11 attacks**.
-4. **Real Aadhaar in.** Meena's wallet → *Import from your Aadhaar Secure QR* → *Sample QR (demo signer)* → change one digit (refused), restore it → type the demo mobile shown → *Create my Aadhaar VC*. Then `/raksha` → **Bank: open an account (KYC)** → *Create request* → *Open in Meena's wallet*: Kavach explains the bank needs a face-verified Aadhaar → *Upgrade with face check* → *Share these* → the desk shows *Verified*.
+3. **Stolen phone.** In Kamla's wallet, make Ravi and Meena her guardians. In a second browser profile, open Kamla's wallet and choose *Lost your old phone? Recover with family*; Ravi and Meena approve from their inboxes. `/shop` syncs, goes offline, refuses the old phone and serves the new one. Finish on `/attacks` → **Run all 21 attacks**.
+4. **Real Aadhaar in.** Meena's wallet → *Import from your Aadhaar Secure QR* → *Sample QR (demo signer)* → change one digit (refused), restore it → type the demo mobile shown → *Send code to my mobile* → type the code from the simulated SMS → *Verify code and create my Aadhaar VC*. Then `/raksha` → **Bank: open an account (KYC)** → *Create request* → *Open in Meena's wallet*: Kavach explains the bank needs a face-verified Aadhaar → *Upgrade with face check* → *Share these* → the desk shows *Verified*.
 
 ### Pages
 
@@ -88,10 +88,12 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` / `HOST` | `8787` / `127.0.0.1` | Listen address |
+| `PUBLIC_ORIGIN` | unset | Canonical `https://host` the server is reached at. Signed URLs use it, and only it (plus loopback) is answered; enables HSTS |
+| `ALLOWED_HOSTS` | unset | Extra comma-separated Host names to answer to, e.g. a LAN IP for phone testing. Anything else gets 421 |
 | `DATA_DIR` | `./data` | Server keys, the demo Secure QR signer key, `state.json` |
 | `PRATINIDHI_DEMO` | `1` | `0` turns off simulated authority endpoints (death registration, medical board, reader certificates), the demo Secure QR signer and sample QRs |
 | `UIDAI_SECURE_QR_CERT` | unset | Comma-separated paths to UIDAI's Secure QR certificate(s) |
-| `TRUST_PROXY` | unset | `1` behind a reverse proxy, so rate limits use `X-Forwarded-For` |
+| `TRUST_PROXY` | `0` | Number of reverse proxies in front; the client is that many `X-Forwarded-For` hops from the right (a client-written header is never trusted) |
 | `STATUS_LIST_TTL_S` | `86400` | Validity of the signed status list; offline readers fail closed after it |
 | `PRATINIDHI_RATE_LIMIT` | `1` | `0` disables rate limits — only for API test rigs (`npm run test:api:live`); logs a warning |
 
@@ -99,9 +101,16 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 
 - **Standards:** SD-JWT VC with UIDAI claim names (`ResidentName`, `AgeAbove75`, …), OID4VCI pre-authorised code with proof of possession and batch issuance, OID4VP request-by-reference with DCQL `claim_sets` and `direct_post`, `did:jwk`, ES256, IETF Token Status List.
 - **Keys:** wallet keys are non-extractable WebCrypto keys in IndexedDB. Permission letters travel through an AES-GCM drop whose key is in the URL fragment, so the relay only sees ciphertext.
-- **Hardening:** CSP and security headers, 256 KiB body cap, per-client rate limits (stricter on recovery, issuance and authority endpoints), demo-only endpoints behind `PRATINIDHI_DEMO`, non-root Docker image, GitHub Actions CI.
+- **Hardening:** see [`SECURITY.md`](SECURITY.md) for the threat model. In short:
+  - **Host and origin:** only loopback, `PUBLIC_ORIGIN` and `ALLOWED_HOSTS` are answered (421 otherwise), and every signed URL is built from that checked origin, so a forged `Host` header can no longer redirect a hospital's signed request to an attacker (DNS rebinding and Host injection).
+  - **Cross-site:** JSON-only POSTs, plus `Sec-Fetch-Site`/`Origin` checks (403); strict CSP, `frame-ancestors 'none'`, COOP/CORP, Permissions-Policy, HSTS on https, `no-store` on the API, `/.well-known/security.txt`.
+  - **Rate limits that hold:** the client address is taken from the proxy hop you configured, never a spoofable header; IPv6 is grouped per /64; buckets expire one by one instead of being cleared all at once.
+  - **Bounded state:** every table (sessions, offers, tokens, drops, inbox, recoveries, DID-auth replay cache, lockouts…) has a size cap and expiry; issuance fails closed before the status list fills; server header/request timeouts; graceful shutdown flushes state.
+  - **Strict tokens:** DID sign-in tokens must be short-lived with a unique id; mandate scopes, delegates and windows are type-checked; future-dated guardian sets are refused; co-sign answers must match the exact request (nonce, audience, mandate, purpose).
+  - **Decompression caps** on the status list, offline QR and Secure QR (zip-bomb proof).
+  - **Supply chain:** `npm audit` must be clean in CI, Dependabot for npm/Actions/Docker, `.dockerignore`, `npm ci --ignore-scripts` in the image.
 - **API contract:** every API `POST` must be `application/json` (else 415), so cross-site forms and `text/plain` beacons cannot reach a handler. Every error is `{ error: "<dotted.code>", message, fields? }` with a status taken from the code: 400 refused, 401 bad DID-auth or token, 403 demo off, 404 unknown resource or route, 405 wrong method (with `Allow`), 413 body too large, 415 wrong content type, 429 rate limit or Secure QR lockout. Unknown `/api` paths never fall through to the web app's HTML, and unexpected exceptions are logged but answered as a bare `server.error`, without internals.
-- **Durable state:** status list, credential index, permission letters, transparency log, guardians, recoveries, inboxes and Secure QR lockouts are written atomically to `DATA_DIR/state.json` after every write. Verifier sessions and relay drops are short-lived and are not kept.
+- **Durable state:** status list, credential index, permission letters, transparency log, guardians, recoveries, inboxes, Secure QR lockouts and pending offers (with their remaining lifetime) are written atomically to `DATA_DIR/state.json` after every write. Verifier sessions and relay drops are short-lived and are not kept.
 - **Privacy:** Secure QR data is checked on the device and only sent when the holder chooses to create the VC. The Sahayak planner is rule-based, every action it takes is still enforced by the mandate cryptography, and no personal data goes to any language model.
 
 ## Verify
@@ -116,6 +125,12 @@ npm run typecheck
 PW_CHROMIUM=/path/to/chrome npm run test:e2e
 ```
 
+Benchmarks (writes `bench/results.json` and `docs/BENCHMARKS.md`; `npm run bench:quick` is the CI smoke run):
+
+```bash
+npm run bench
+```
+
 API suite only, in-process (scale the fuzzer with `FUZZ_RUNS`, replay a failure with `FUZZ_SEED`):
 
 ```bash
@@ -128,9 +143,9 @@ The same suite black-box against a running server (start it with `PRATINIDHI_RAT
 API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
 ```
 
-298 unit, integration and API tests and 6 Playwright journeys, all run in CI. CI also runs the deep fuzz and the black-box run.
+366 unit, integration and API tests (93 core, 273 server) and 6 Playwright journeys, all run in CI. CI also runs `npm audit`, the deep fuzz, the black-box run and a benchmark smoke run that fails if any attack gets through.
 
-- **API (208 tests across 40 endpoints):**
+- **API (218 tests across 44 endpoints):**
   - **Route inventory:** the build fails if any route lacks a contract entry.
   - **Per endpoint:** documented status and error code for a bare request; JSON error shape; security headers; 405 + `Allow` for the wrong method; 400 `request.malformed_json` for broken JSON; 415 for `text/plain`, form and multipart bodies; 4xx for non-object JSON.
   - **Edges:** validation errors name the bad fields; length caps; 413 that does not poison keep-alive; no stack traces or paths in any error.
@@ -140,13 +155,44 @@ API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
   - **Seeded fuzzer:** random near-miss and corrupted JSON, prototype-pollution payloads, hostile path params and query strings, junk `Authorization` headers. Invariants: never a 5xx, always the JSON error shape, `Object.prototype` untouched.
   - **Mutation check:** reintroducing the malformed-JSON 500, removing the content-type gate, a token-redeem race or DID-auth replay each turns the suite red.
 
-- **Core:** SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs, Raksha, status list, guardian sets, offline QR packing, Secure QR (decode, signature, tampering, mobile hash, `.cer` parsing), and the 11-attack suite.
-- **Server:** issuance → enrolment → delegation → agent → revoke; Raksha; guardian recovery and a thief's guardian swap; offline shop; security headers, body cap, demo gate, rate limits; Secure QR bridge (forged QR, photocopy lockout, evidence, production mode); assurance (bank refuses a Secure-QR VC, accepts a face-verified one); state and lockouts surviving a restart.
+- **Core:** SD-JWT tampering and forged disclosures, KB-JWT replay, widening redelegation, forged chains, agent rules, revocation, Kavach, ledger, Merkle proofs, Raksha, status list, guardian sets, offline QR packing, Secure QR (decode, signature, tampering, mobile hash, `.cer` parsing), the 21-attack suite, the incremental Merkle log against a reference RFC 6962 implementation (every root, audit path and consistency proof up to 70 leaves), decompression bombs, strict token shapes, and Kavach against obfuscated scam text and lookalike verifiers with zero false alarms on the demo's real purposes.
+- **Server:** issuance → enrolment → delegation → agent → revoke; Raksha; guardian recovery and a thief's guardian swap; offline shop; security headers, body cap, demo gate, rate limits; Secure QR bridge (forged QR, photocopy lockout, one-time code mismatch / expiry / throttling, SMS hook, evidence, production mode); Host injection and DNS rebinding, cross-site POSTs, spoofed `X-Forwarded-For`, bounded tables and expiry, DID-auth replay, log proofs over HTTP; assurance (bank refuses a Secure-QR VC, accepts a face-verified one); state and lockouts surviving a restart.
 - **Browser (one worker, shared demo server):** delegation journey, Kavach scam block in Hindi, hospital self-presentation, Raksha, stolen phone, Secure QR → VC → bank KYC upgrade. Screenshots are in `docs/screenshots/`.
+
+## Benchmarks
+
+Measured with `npm run bench` on Intel(R) Xeon(R) Processor @ 2.10GHz (4 cores), Node v22.23.5, one thread, ES256 via WebCrypto. Full tables with p50/p95/p99: [docs/BENCHMARKS.md](docs/BENCHMARKS.md); raw: [bench/results.json](bench/results.json).
+
+| Operation | ops/s | p50 (ms) | p99 (ms) |
+|---|---:|---:|---:|
+| Issue an Aadhaar SD-JWT VC | 2,376 | 0.38 | 1.70 |
+| Present 2 of 11 claims with key binding | 2,211 | 0.40 | 1.25 |
+| Verify a direct presentation | 1,059 | 0.85 | 2.92 |
+| Verify a delegated presentation (1 link) | 780 | 1.16 | 4.83 |
+| Verify a delegated presentation (4 links, the maximum) | 370 | 2.38 | 7.23 |
+| Sign a 131,072-entry status list | 2,233 | 0.40 | 1.14 |
+| Kavach check incl. lookalike scan over 201 verifiers | 3,111 | 0.30 | 0.90 |
+| Decode + verify a Secure QR | 1,883 | 0.46 | 3.12 |
+| HTTP: create + sign a verifier request | 1,441 | 0.63 | 2.36 |
+| HTTP: trust registry | 22,666 | 0.04 | 0.09 |
+
+**What changed, measured before and after:**
+
+| | Before | After |
+|---|---:|---:|
+| Transparency log: new root at 100,000 events | 3,765 ms | 0.18 ms (**20,631×**) |
+| Transparency log: inclusion proof at 100,000 | 3,874 ms | 0.17 ms (**22,400×**) |
+| Transparency log: consistency proofs | none | 0.18 ms |
+| Kavach: disguised scam messages caught | 4 / 24 | **24 / 24** |
+| Kavach: false alarms on real purposes | 0 / 18 | 0 / 18 |
+| Attack console | 11 / 11 blocked | **21 / 21** blocked, 21 / 21 honest twins pass (328 ms) |
+| Secure QR from a photocopy | mobile hash brute-forced in 1,266 ms | still brute-forceable, so a one-time code to that phone is now required |
+| Forged `Host` header | signed request pointed at the attacker | 421 in 4 µs |
 
 ## Known limits
 
 - The Secure QR decoder follows UIDAI's published layout and open-source decoders but has only been tested against our own signer, not a real card or UIDAI's live certificate.
+- SMS delivery of the Secure QR one-time code is simulated: plug a gateway into `createApp({ sms })`; production mode refuses imports without one.
 - Face authentication is simulated, so `high` assurance is only as strong as that step. Which purposes need `high` is server policy, not yet a trust-registry field.
 - Real Secure QR photos are JPEG 2000, which Chrome cannot display; the preview omits the picture (the data is still carried).
 - Offline verification covers self-presentation only, not delegated presentations.
@@ -160,4 +206,5 @@ API_BASE_URL=http://127.0.0.1:8799 npm run test:api:live
 | `apps/server` | Hono server: simulated issuers and Secure QR bridge, trust registry, verifiers, mandate status and log, relay, inbox, Sahayak agent |
 | `apps/web` | React wallet, verifier desks, agent console, Raksha desk, offline shop, attack console |
 | `e2e` | Playwright journeys |
-| `docs` | Pitch, screenshots, design rationale (`docs/superpowers/specs/`) |
+| `bench` | Benchmark harness (`npm run bench`) and the previous implementations it compares against |
+| `docs` | Pitch, screenshots, [benchmarks](docs/BENCHMARKS.md), design rationale (`docs/superpowers/specs/`) |

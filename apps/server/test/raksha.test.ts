@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const B = 'http://t.local';
+const B = 'http://localhost';
 const DAY = 86400_000;
 
 describe('Raksha end-to-end', async () => {
@@ -64,6 +64,9 @@ describe('Raksha end-to-end', async () => {
     expect(note.data.verifier).toContain('Aravali');
     const approval = await C.createApproval({ key: meena.privateKey, jwk: meena.publicJwk, mandate: note.data.mandate, clientId: note.data.client_id, nonce: note.data.nonce, purpose: note.data.purpose.code, now: clock });
     // Kamla is not a co-signer: her approval is refused at the ask
+    // An approval made for another request (or letter, or verifier) is refused, not stored as if it were consent.
+    const misbound = await C.createApproval({ key: meena.privateKey, jwk: meena.publicJwk, mandate: note.data.mandate, clientId: note.data.client_id, nonce: 'some-other-request', purpose: note.data.purpose.code, now: clock });
+    expect((await call(`/api/asks/${ask.id}/answer`, { token: misbound })).json.error).toBe('ask.answer_mismatch');
     const kamlaApproval = await C.createApproval({ key: kamla.privateKey, jwk: kamla.publicJwk, mandate: note.data.mandate, clientId: note.data.client_id, nonce: note.data.nonce, purpose: note.data.purpose.code, now: clock });
     expect((await call(`/api/asks/${ask.id}/answer`, { token: kamlaApproval })).status).toBe(400);
     expect((await call(`/api/asks/${ask.id}/answer`, { token: approval })).json.answered).toBe(1);

@@ -37,6 +37,11 @@ export async function verifyGuardianSet(token: string, now: Date): Promise<Guard
   if (typeof iss !== 'string' || !iss.startsWith('did:jwk:')) throw new ProtocolError('recovery.guardians_invalid');
   const { payload } = await verifyJwt<GuardianSet & Record<string, unknown>>(token, jwkFromDid(iss), { typ: GUARDIANS_TYP, now, errorPrefix: 'recovery' });
   validateGuardianSet(payload);
+  // Sets are ordered by iat. A set dated in the future would outrank every later honest change (a thief with the
+  // phone for a minute could pre-date one to 2099 and lock the owner out of ever replacing it).
+  if (typeof payload.iat !== 'number' || !Number.isInteger(payload.iat) || payload.iat > epochSeconds(now) + 120) {
+    throw new ProtocolError('recovery.guardians_iat_invalid', 'Guardian set is dated in the future');
+  }
   return payload;
 }
 

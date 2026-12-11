@@ -2,7 +2,7 @@
   "name": "pratinidhi",
   "private": true,
   "version": "0.1.0",
-  "description": "Pratinidhi: verifiable, scoped, revocable delegation for Aadhaar Verifiable Credentials — for people and AI agents acting on a citizen's behalf.",
+  "description": "Pratinidhi: verifiable, scoped, revocable delegation for Aadhaar Verifiable Credentials \u2014 for people and AI agents acting on a citizen's behalf.",
   "type": "module",
   "workspaces": [
     "packages/*",
@@ -19,7 +19,9 @@
     "test": "vitest run",
     "test:api": "vitest run --project server test/api",
     "test:api:live": "API_BASE_URL=${API_BASE_URL:-http://127.0.0.1:8787} FUZZ_RUNS=${FUZZ_RUNS:-15} vitest run --project server test/api",
-    "test:e2e": "npm run build && PW_CHROMIUM=${PW_CHROMIUM:-} playwright test --trace off"
+    "test:e2e": "npm run build && PW_CHROMIUM=${PW_CHROMIUM:-} playwright test --trace off",
+    "bench": "tsx bench/run.ts",
+    "bench:quick": "tsx bench/run.ts --quick"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",

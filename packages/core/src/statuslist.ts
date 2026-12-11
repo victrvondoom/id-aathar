@@ -5,6 +5,7 @@
  * verifier can keep using a cached list until it expires: then it must fail closed.
  */
 import type { JWK } from 'jose';
+import { compress, decompress } from './compress';
 import { b64u, epochSeconds } from './encoding';
 import { ProtocolError } from './errors';
 import { signJwt, verifyJwt } from './jwt';
@@ -16,12 +17,11 @@ export const STATUS_LIST_SIZE = 1 << 17;
 export interface StatusRef { status_list: { idx: number; uri: string } }
 export interface StatusListPayload { sub: string; iat: number; exp: number; ttl: number; status_list: { bits: 1; lst: string } }
 
-async function pipe(bytes: Uint8Array, stream: CompressionStream | DecompressionStream): Promise<Uint8Array> {
-  const out = new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(stream));
-  return new Uint8Array(await out.arrayBuffer());
-}
-export const deflate = (b: Uint8Array) => pipe(b, new CompressionStream('deflate'));
-export const inflate = (b: Uint8Array) => pipe(b, new DecompressionStream('deflate'));
+/** Largest status list accepted (8 Mi credentials); the lists this issuer publishes are 16 KiB. */
+export const MAX_STATUS_LIST_BYTES = 1 << 20;
+export const deflate = (b: Uint8Array) => compress(b, 'deflate');
+/** zlib inflate, capped: a hostile list or QR cannot expand past `maxBytes`. */
+export const inflate = (b: Uint8Array, maxBytes = MAX_STATUS_LIST_BYTES, errorCode?: string) => decompress(b, 'deflate', maxBytes, errorCode);
 
 export function newStatusBits(size = STATUS_LIST_SIZE) { return new Uint8Array(size / 8); }
 /** Bit order per the draft: index 0 is the least significant bit of byte 0. 1 = invalid. */
@@ -55,7 +55,11 @@ export async function verifyStatusList(token: string, issuerJwk: JWK, uri: strin
   }
   if (payload.sub !== uri) throw new ProtocolError('status.list_subject', 'Status list is for a different URI');
   if (payload.status_list?.bits !== 1) throw new ProtocolError('status.list_bits', 'Only 1-bit status lists are supported');
-  return { uri, bits: await inflate(b64u.decode(payload.status_list.lst)), iat: payload.iat, exp: payload.exp };
+  if (typeof payload.status_list.lst !== 'string') throw new ProtocolError('status.list_malformed', 'Status list has no bitstring');
+  let bits: Uint8Array;
+  try { bits = await inflate(b64u.decode(payload.status_list.lst), MAX_STATUS_LIST_BYTES, 'status.list_too_large'); }
+  catch (e) { throw (e as ProtocolError).code === 'status.list_too_large' ? e : new ProtocolError('status.list_malformed', 'Status list does not decompress'); }
+  return { uri, bits, iat: payload.iat, exp: payload.exp };
 }
 
 /** `VerifyEnv.credentialActive` backed by verified lists. Unknown list URIs fail closed. */
