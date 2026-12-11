@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const B = 'http://t.local';
+const B = 'http://localhost';
 
 describe('stolen phone: guardian recovery, status list, offline shop', async () => {
   const clock = new Date();

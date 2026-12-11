@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const B = 'http://t.local';
+const B = 'http://localhost';
 const DAY = 86400_000;
 
 describe('end-to-end: issue → delegate → agent books → revoke', async () => {
@@ -118,6 +118,15 @@ describe('end-to-end: issue → delegate → agent books → revoke', async () =
     expect(Object.keys(sess.result.credentials[0].disclosed).sort()).toEqual(['AgeAbove75', 'ResidentName']);
     const receipt = C.peekReceipt(sess.receipt);
     expect(receipt.actor.kind).toBe('delegate');
+    expect(receipt.purpose.service?.id).toBe('eye-appointment');
+    expect(receipt.outcome?.policy_digest).toBe(await C.servicePolicyDigest(C.getServicePolicy('eye-appointment')));
+    expect(t1.trace).toContainEqual(expect.objectContaining({ step: 'Plan minimum evidence', ok: true }));
+    // The agent reports the service adapter's answer; verification alone is not a completed booking.
+    expect(t1.trace).toContainEqual(expect.objectContaining({ step: 'Hand to service', detail: expect.stringMatching(/Simulated service desk reference SIM-EYE-.*: submitted\. Not complete/) }));
+    const journey = (await call(`/api/services/journeys/${t1.journey}`)).json;
+    expect(journey.consent.actor).toEqual({ kind: 'delegate', delegates: [{ name: 'Ravi Kumar', kind: 'human' }, { name: 'Sahayak AI', kind: 'ai_agent' }] });
+    expect(journey.journey).toMatchObject({ completed: false, simulated: true });
+    expect(journey.action).toMatchObject({ simulated: true, request_ref: t1.session });
 
     // Kamla's inbox got the receipt
     const auth = await C.createDidAuth({ key: kamla.privateKey, jwk: kamla.publicJwk, aud: 'pratinidhi:inbox', now: new Date() });

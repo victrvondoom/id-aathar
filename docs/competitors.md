@@ -48,7 +48,7 @@ Reference code, not competitors: [abee-narayan](https://github.com/abee-narayan)
 
 ## E. How Pratinidhi compares
 
-Ranked by observable implementation, Pratinidhi is ahead on lifecycle depth. No public competitor has scoped and revocable delegation, AI-agent mandates, M-of-N co-sign, guardian recovery, a Token Status List, offline QR verification with fail-closed revocation, Secure QR → VC with assurance levels, and an 11-attack console together. Most of these competitors show one flow with simulated identity.
+Ranked by observable implementation, Pratinidhi is ahead on lifecycle depth. No public competitor has scoped and revocable delegation, AI-agent mandates, M-of-N co-sign, guardian recovery, a Token Status List, offline QR verification with fail-closed revocation, Secure QR → VC with assurance levels, and a 21-attack console together. Most of these competitors show one flow with simulated identity.
 
 **Where competitors pointed at real gaps, and what changed (2026-12-11):**
 

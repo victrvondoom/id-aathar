@@ -1,4 +1,5 @@
 export * from './errors';
+export * from './compress';
 export * from './encoding';
 export * from './keys';
 export * from './jwt';
@@ -19,3 +20,5 @@ export * from './recovery';
 export * from './offline';
 export * from './attacks';
 export * from './aadhaarqr';
+export * from './services';
+export * from './journey';

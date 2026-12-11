@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as C from '@pratinidhi/core';
 import { createApp } from '../src/app';
 
-const B = 'http://t.local';
+const B = 'http://localhost';
 
 describe('restart keeps revocations, letters, log and guardians', () => {
   it('state survives a server restart', async () => {
@@ -51,9 +51,9 @@ describe('restart keeps the Secure QR lockout', () => {
     let app = await mk();
     const post = async (path: string, body: unknown) => (await (await app.request(B + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json()) as any;
     const demo = (await (await app.request(B + '/api/demo/secure-qr/meena')).json()) as { qr: string; mobile: string };
-    for (let i = 0; i < 5; i++) await post('/api/issuers/uidai/secure-qr/offer', { qr: demo.qr, mobile: '9999999999' });
+    for (let i = 0; i < 5; i++) await post('/api/issuers/uidai/secure-qr/otp', { qr: demo.qr, mobile: '9999999999' });
     await new Promise((r) => setTimeout(r, 50)); // let the atomic snapshot land
     app = await mk();
-    expect((await post('/api/issuers/uidai/secure-qr/offer', { qr: demo.qr, mobile: demo.mobile })).error).toBe('secureqr.locked');
+    expect((await post('/api/issuers/uidai/secure-qr/otp', { qr: demo.qr, mobile: demo.mobile })).error).toBe('secureqr.locked');
   });
 });

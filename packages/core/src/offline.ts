@@ -47,12 +47,19 @@ export async function inspectOfflineRequest(jwt: string, registry: Pick<Registry
   return { request: payload, reader: cert.sub };
 }
 
+/** A QR code holds at most ~4 KB; a presentation inflates to a few KB. Anything bigger is not ours. */
+const MAX_QR_CHARS = 16_000;
+const MAX_QR_JSON_BYTES = 128 * 1024;
 /** Compact QR payload: zlib(JSON) → base64url, with a prefix so a scanner can tell what it read. */
 export async function packQr(prefix: 'PVR1' | 'PVP1', value: unknown) { return `${prefix}:${b64u.encode(await deflate(utf8(JSON.stringify(value))))}`; }
 export async function unpackQr<T>(prefix: 'PVR1' | 'PVP1', text: string): Promise<T> {
   const t = text.trim();
   if (!t.startsWith(prefix + ':')) throw new ProtocolError('offline.qr_kind', `Expected a ${prefix === 'PVR1' ? 'request' : 'response'} QR`);
-  try { return JSON.parse(fromUtf8(await inflate(b64u.decode(t.slice(prefix.length + 1))))) as T; } catch { throw new ProtocolError('offline.qr_corrupt', 'QR could not be read'); }
+  if (t.length > MAX_QR_CHARS) throw new ProtocolError('offline.qr_too_large', 'QR data is too long');
+  let raw: Uint8Array;
+  try { raw = await inflate(b64u.decode(t.slice(prefix.length + 1)), MAX_QR_JSON_BYTES, 'offline.qr_too_large'); }
+  catch (e) { throw (e as ProtocolError).code === 'offline.qr_too_large' ? e : new ProtocolError('offline.qr_corrupt', 'QR could not be read'); }
+  try { return JSON.parse(fromUtf8(raw)) as T; } catch { throw new ProtocolError('offline.qr_corrupt', 'QR could not be read'); }
 }
 
 export interface TrustBundle { syncedAt: string; registry: RegistrySnapshot; statusLists: Array<{ iss: string; uri: string; jwt: string }> }

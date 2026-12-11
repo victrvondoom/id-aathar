@@ -58,9 +58,14 @@ export async function secureQrAnchors(): Promise<C.SecureQrAnchor[]> {
 export async function previewSecureQr(qr: string) {
   return C.verifySecureQr(qr, await secureQrAnchors());
 }
-/** Exchange a verified Secure QR + registered mobile for an Aadhaar VC (3 pairwise copies). */
-export async function importSecureQr(w: Wallet, qr: string, mobile: string) {
-  const offer = await api('/api/issuers/uidai/secure-qr/offer', { qr, mobile });
+export type SecureQrChallenge = { challenge: string; sent_to: string; expires_in: number; simulated_sms?: { to: string; text: string; code: string } };
+/** Step 1: the issuer checks the mobile against the hash inside the QR, then sends a one-time code to it. */
+export async function requestSecureQrOtp(qr: string, mobile: string) {
+  return api<SecureQrChallenge>('/api/issuers/uidai/secure-qr/otp', { qr, mobile });
+}
+/** Step 2: the code proves the person holds that phone now; exchange it for an Aadhaar VC (3 pairwise copies). */
+export async function completeSecureQr(w: Wallet, challenge: string, code: string) {
+  const offer = await api('/api/issuers/uidai/secure-qr/offer', { challenge, code });
   await receiveCredential(w, offer.grants[PREAUTH]['pre-authorized_code'], C.SIM_ISSUERS.UIDAI, 3);
 }
 export async function demoSecureQr(residentId: string) {
@@ -84,15 +89,16 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
   const { request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id && o.status === 'active')?.jwk ?? null, new Date());
   const registration = trust === 'registered' ? reg.ovses.find((o) => o.id === request.client_id) ?? null : null;
 
-  // Acting for someone: a held mandate that covers this purpose and kind of verifier.
-  const cover = registration && w.held.find((h) => {
+  // Seva previews the selected resident's own cards. Do not silently switch to a different
+  // principal's held mandate at handoff. Delegation remains available in the existing wallet flow.
+  const cover = !request.purpose.service && registration && w.held.find((h) => {
     const m = C.decodeMandate(h.bundle.chain[h.bundle.chain.length - 1]!);
     return m.scope.purposes.includes(request.purpose.code) && m.scope.verifier_categories.some((c) => registration.categories.includes(c)) && m.exp * 1000 > Date.now();
   });
   if (cover) {
     const mandate = C.decodeMandate(cover.bundle.chain[cover.bundle.chain.length - 1]!);
     const held = cover.bundle.credentials.map((c, i) => ({ id: `m${i}`, vct: c.vct, sdJwt: c.sdJwt, key: w.key }));
-    const assessment = await C.assessRequest({ request, trust, registration, held, mandateScope: mandate.scope, now: new Date() });
+    const assessment = await C.assessRequest({ request, trust, registration, held, mandateScope: mandate.scope, registry: reg, now: new Date() });
     return { jwt, request, trust, registration, assessment, rid: ridOf(request), held, onBehalf: { bundle: cover.bundle, jti: cover.jti, mandate } };
   }
 
@@ -117,7 +123,7 @@ export async function loadRequest(w: Wallet, requestUri: string): Promise<Loaded
     }
     held.push({ id: chosen.id, vct, sdJwt: chosen.sdJwt, key: chosen.key ?? w.key, pairwise: chosen.pairwise });
   }
-  const assessment = await C.assessRequest({ request, trust, registration, held, now: new Date() });
+  const assessment = await C.assessRequest({ request, trust, registration, held, registry: reg, now: new Date() });
   return { jwt, request, trust, registration, assessment, rid: ridOf(request), held };
 }
 
@@ -132,9 +138,15 @@ export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: s
   const res = await directPost(r.request.response_uri, vp, r.request.state);
   if (res.receipt) w.receipts = [res.receipt, ...w.receipts];
   await log(w, 'shared', { verifier: r.request.client_id, purpose: r.request.purpose?.code, claims: r.assessment.plan.flatMap((p) => p.claims), status: res.status, ...(r.onBehalf ? { on_behalf_of: r.onBehalf.bundle.principalName } : {}), ...(picked[0]?.pairwise ? { copy: 'pairwise' } : {}) });
-  if (res.offer) await receiveCredential(w, res.offer, C.SIM_ISSUERS.NHA);
+  // A credential offer that follows a verification is never accepted silently: the resident chooses (acceptOffer).
   await saveWallet(w);
-  return res as { status: string; result: C.VerificationResult; offer?: string };
+  return res as { status: string; result: C.VerificationResult; offer?: string; journey_ref?: string };
+}
+
+/** The resident explicitly adds a card offered by a verifier (e.g. the NHA desk's Ayushman card). */
+export async function acceptOffer(w: Wallet, code: string, issuer: string = C.SIM_ISSUERS.NHA) {
+  await receiveCredential(w, code, issuer);
+  await saveWallet(w);
 }
 
 // ---------------------------------------------------------------- Raksha asks

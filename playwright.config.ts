@@ -6,7 +6,7 @@ export default defineConfig({
   workers: 1, // one shared demo server: recovery and death registration change Kamla's status for every test
   use: { baseURL: 'http://127.0.0.1:8799', launchOptions: { executablePath: process.env.PW_CHROMIUM } },
   webServer: {
-    command: 'rm -rf /tmp/pratinidhi-e2e && DATA_DIR=/tmp/pratinidhi-e2e PORT=8799 npx tsx apps/server/src/main.ts',
+    command: 'rm -rf /tmp/pratinidhi-e2e && DATA_DIR=/tmp/pratinidhi-e2e PORT=8799 node --import tsx apps/server/src/main.ts',
     url: 'http://127.0.0.1:8799/api/health',
     reuseExistingServer: false,
   },

@@ -112,8 +112,25 @@ export function attenuationViolations(
   return v;
 }
 
+const isStrings = (v: unknown, max: number, len = 120): v is string[] =>
+  Array.isArray(v) && v.length <= max && v.every((x) => typeof x === 'string' && x.length > 0 && x.length <= len);
+
+/**
+ * Structural check of a mandate's scope and caveats. Runs at issuance and again on every link at verification:
+ * a delegate can hand-sign a child mandate, so nothing in it may be trusted to have the right types (a string
+ * where an array belongs would turn `includes` into a substring test and silently widen the scope).
+ */
 function validateShape(scope: MandateScope, caveats: MandateCaveats) {
-  if (!scope || typeof scope.claims !== 'object' || !Object.values(scope.claims).some((c) => c.length)) {
+  if (!scope || typeof scope !== 'object' || !caveats || typeof caveats !== 'object') throw new ProtocolError('mandate.scope_invalid', 'Scope and caveats must be objects');
+  if (!scope.claims || typeof scope.claims !== 'object' || Array.isArray(scope.claims)) throw new ProtocolError('mandate.scope_invalid', 'scope.claims must map credential types to claim lists');
+  const vcts = Object.entries(scope.claims);
+  if (vcts.length > 8 || vcts.some(([vct, claims]) => vct.length > 200 || !isStrings(claims, 40, 64))) {
+    throw new ProtocolError('mandate.scope_invalid', 'scope.claims must map at most 8 credential types to lists of claim names');
+  }
+  if (!isStrings(scope.purposes, 20) || !isStrings(scope.verifier_categories, 20)) throw new ProtocolError('mandate.scope_invalid', 'purposes and verifier_categories must be lists of names');
+  if (scope.states !== undefined && !isStrings(scope.states, 40, 8)) throw new ProtocolError('mandate.scope_invalid', 'states must be a list of state codes');
+  if (scope.verifiers !== undefined && !isStrings(scope.verifiers, 50, 200)) throw new ProtocolError('mandate.scope_invalid', 'verifiers must be a list of verifier ids');
+  if (!vcts.some(([, c]) => c.length)) {
     throw new ProtocolError('mandate.scope_empty', 'A mandate must allow at least one claim');
   }
   if (!scope.purposes?.length) throw new ProtocolError('mandate.scope_empty', 'A mandate needs at least one purpose');
@@ -195,6 +212,14 @@ export async function verifyMandateJwt(jwt: string, now: Date): Promise<MandateP
     throw new ProtocolError('mandate.depth_exceeded', 'Mandate depth is invalid or exceeds max_depth');
   }
   if (typeof payload.exp !== 'number') throw new ProtocolError('mandate.no_expiry', 'Mandates must expire');
+  if (typeof payload.nbf !== 'number' || payload.exp <= payload.nbf) throw new ProtocolError('mandate.window_invalid', 'Mandate must end after it starts');
+  const d = payload.delegate as Partial<MandateDelegate> | undefined;
+  if (!d || (d.kind !== 'human' && d.kind !== 'ai_agent') || typeof d.name !== 'string' || d.name.length > 80 || (d.agent_id !== undefined && typeof d.agent_id !== 'string')) {
+    throw new ProtocolError('mandate.delegate_invalid', 'Delegate must be a human or an AI agent with a name');
+  }
+  if (typeof payload.label !== 'string' || payload.label.length > 80 || typeof payload.jti !== 'string' || payload.jti.length > 200) {
+    throw new ProtocolError('mandate.label_invalid', 'Mandate label or id is malformed');
+  }
   if (!(await sameKey(payload.cnf.jwk, jwkFromDid(payload.sub)))) throw new ProtocolError('mandate.cnf_mismatch', 'Delegate key does not match subject');
   return payload;
 }

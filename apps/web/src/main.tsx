@@ -10,6 +10,7 @@ import { OvsePage } from './pages/Ovse';
 import { RakshaPage } from './pages/Raksha';
 import { ShopPage } from './pages/Shop';
 import { AttacksPage } from './pages/Attacks';
+import { ServicesPage } from './pages/Services';
 
 // Offline shell (production builds only): wallets and the shop reader open with no signal after one visit.
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
@@ -22,6 +23,7 @@ createRoot(document.getElementById('root')!).render(
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<HomePage />} />
+          <Route path="/services" element={<ServicesPage />} />
           <Route path="/wallet/:profile" element={<WalletPage />} />
           <Route path="/agent" element={<AgentPage />} />
           <Route path="/ovse" element={<OvsePage />} />

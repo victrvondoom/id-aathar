@@ -20,7 +20,7 @@ test('no signal: the wallet and shop reader open from the offline shell; API ans
   await page.goto('/shop'); // a page never opened before also comes from the shell
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
   await expect(page.getByTestId('offline-banner')).toBeVisible();
-  await page.screenshot({ path: 'docs/screenshots/22-offline-shell.png' });
+  await page.screenshot({ path: 'docs/screenshots/28-offline-shell.png' });
   await context.setOffline(false);
   await page.goto('/wallet/ravi');
   await expect(page.getByTestId('offline-banner')).toHaveCount(0);
