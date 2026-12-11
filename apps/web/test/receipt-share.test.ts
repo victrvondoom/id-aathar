@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as C from '@pratinidhi/core';
-import { api } from '../src/lib/api';
+import { api, directPost } from '../src/lib/api';
 import { recordActivity } from '../src/lib/activity';
 import { share, type LoadedRequest } from '../src/lib/ops';
 import { log, saveWallet, type Wallet } from '../src/lib/store';
 import { cachedRegistry, registry } from '../src/lib/trust';
 
-vi.mock('../src/lib/api', () => ({ api: vi.fn() }));
+vi.mock('../src/lib/api', () => ({ api: vi.fn(), directPost: vi.fn() }));
 vi.mock('../src/lib/activity', () => ({ getActivity: vi.fn(), recordActivity: vi.fn() }));
 vi.mock('../src/lib/store', () => ({ log: vi.fn(), saveWallet: vi.fn() }));
 vi.mock('../src/lib/trust', () => ({ registry: vi.fn(), cachedRegistry: vi.fn() }));
@@ -36,7 +36,8 @@ describe('receipt retention after successful sharing', async () => {
   };
   const signed = await C.createReceipt(base, signing.privateKey, new Date());
   const request = {
-    rid: 'local-request-123', request: { client_id: verifier.id, purpose: base.purpose, response_uri: '/api/ovse/requests/local-request-123/response' },
+    rid: 'local-request-123', request: { client_id: verifier.id, purpose: base.purpose,
+      response_uri: '/api/ovse/requests/local-request-123/response', state: 'local-state+with/slash?=value' },
     assessment: { canShare: true, plan: [{ credentialId: 'local-card', queryId: 'q', claims: ['ResidentName', 'MaskedUID'] }] },
     held: [{ id: 'local-card', vct: C.VCT.AADHAAR, sdJwt: 'local-card', key: signing }],
   } as unknown as LoadedRequest;
@@ -48,7 +49,7 @@ describe('receipt retention after successful sharing', async () => {
     wallet = { profile: 'kamla', name: 'Kamla Devi', key: signing, did: 'did:local:kamla', credentials: [], given: [], held: [], receipts: [], ledger: [] };
     savedReceipts = [];
     vi.mocked(C.buildVpToken).mockResolvedValue(vp);
-    vi.mocked(api).mockResolvedValue({ status: 'verified', receipt: signed.jwt, result: { ok: true } });
+    vi.mocked(directPost).mockResolvedValue({ status: 'verified', receipt: signed.jwt, result: { ok: true } });
     vi.mocked(registry).mockResolvedValue(trusted);
     vi.mocked(cachedRegistry).mockReturnValue(null);
     vi.mocked(saveWallet).mockImplementation(async (w) => { savedReceipts = [...w.receipts]; });
@@ -68,7 +69,9 @@ describe('receipt retention after successful sharing', async () => {
     expect(result).toMatchObject({ status: 'verified' });
     expect(result.receipt_warning).toBeUndefined();
     expect(recordedCheck()).toMatchObject({ state: 'checked', receiptJti: signed.receipt.jti });
-    expect(api).toHaveBeenCalledTimes(1);
+    expect(directPost).toHaveBeenCalledTimes(1);
+    expect(directPost).toHaveBeenCalledWith(request.request.response_uri, vp, request.request.state);
+    expect(api).not.toHaveBeenCalled();
   });
 
   it('retains evidence as unavailable without keys and permits a later independent check', async () => {
@@ -105,7 +108,7 @@ describe('receipt retention after successful sharing', async () => {
 
   it('retains a plausible token with an invalid signature without trusting its fields', async () => {
     const altered = await C.createReceipt(base, otherSigning.privateKey, new Date());
-    vi.mocked(api).mockResolvedValue({ status: 'verified', receipt: altered.jwt });
+    vi.mocked(directPost).mockResolvedValue({ status: 'verified', receipt: altered.jwt });
     const result = await share(wallet, request);
     expect(result.receipt_warning).toBe('receipt.signature_invalid');
     expect(recordedCheck()).toMatchObject({ state: 'invalid', code: 'receipt.signature_invalid' });
@@ -115,7 +118,7 @@ describe('receipt retention after successful sharing', async () => {
 
   it('keeps a signed receipt for another presentation invalid', async () => {
     const unrelated = await C.createReceipt({ ...base, presentation_digest: 'another-presentation' }, signing.privateKey, new Date());
-    vi.mocked(api).mockResolvedValue({ status: 'verified', receipt: unrelated.jwt });
+    vi.mocked(directPost).mockResolvedValue({ status: 'verified', receipt: unrelated.jwt });
     const result = await share(wallet, request);
     expect(result.receipt_warning).toBe('receipt.presentation_mismatch');
     expect(recordedCheck()).toMatchObject({ state: 'invalid', code: 'receipt.presentation_mismatch' });
@@ -128,7 +131,7 @@ describe('receipt retention after successful sharing', async () => {
   });
 
   it.each(['not-a-receipt', '', 'x'.repeat(65537), { receipt: 'not-a-string' }])('refuses malformed or oversized whole-token evidence', async (receipt) => {
-    vi.mocked(api).mockResolvedValue({ status: 'verified', receipt });
+    vi.mocked(directPost).mockResolvedValue({ status: 'verified', receipt });
     const result = await share(wallet, request);
     expect(result.receipt_warning).toBe('receipt.malformed');
     expect(recordedCheck()).toMatchObject({ state: 'invalid', code: 'receipt.malformed' });
@@ -142,7 +145,7 @@ describe('receipt retention after successful sharing', async () => {
     expect(result).toMatchObject({ status: 'verified', storage_warning: 'wallet.evidence_not_saved' });
     expect(wallet.receipts).toEqual([signed.jwt]);
     expect(savedReceipts).toEqual([]);
-    expect(api).toHaveBeenCalledTimes(1);
+    expect(directPost).toHaveBeenCalledTimes(1);
   });
 
   it('clears a transient write warning after the final save succeeds', async () => {

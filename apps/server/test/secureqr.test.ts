@@ -134,7 +134,7 @@ describe('assurance levels: the bank needs a face-verified Aadhaar', async () =>
     const { request, trust } = await C.inspectRequestObject(jwt, async (id) => reg.ovses.find((o) => o.id === id)?.jwk ?? null, new Date());
     const a = await C.assessRequest({ request, trust, registration: reg.ovses.find((o) => o.id === request.client_id) ?? null, held: [{ id: '0', vct: C.VCT.AADHAAR, sdJwt }], now: new Date() });
     const vp = await C.buildVpToken({ request, key: holder.privateKey, now: new Date(), selections: [{ queryId: 'aadhaar', sdJwt, claims: ['ResidentName', 'MaskedUID'] }] });
-    return { a, request, r: await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp }) };
+    return { a, request, r: await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp, state: request.state }) };
   }
 
   it('credentials state how the holder was checked', () => {

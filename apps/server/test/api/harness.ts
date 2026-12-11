@@ -36,7 +36,8 @@ export async function boot(opts: { rateLimit?: boolean; demo?: boolean } = {}) {
 }
 
 /** Every route the server exposes, with a concrete sample path and what a bare request (no auth, `{}` body) must return. */
-export const CONTRACT: Array<{ method: 'GET' | 'POST'; path: string; sample: string; bare: number; error?: string; type?: string }> = [
+/** `form`: the route also accepts application/x-www-form-urlencoded (OID4VP direct_post), so a form body is not a 415. */
+export const CONTRACT: Array<{ method: 'GET' | 'POST'; path: string; sample: string; bare: number; error?: string; type?: string; form?: boolean }> = [
   { method: 'GET', path: '/api/health', sample: '/api/health', bare: 200 },
   { method: 'GET', path: '/api/registry', sample: '/api/registry', bare: 200 },
   { method: 'GET', path: '/api/residents', sample: '/api/residents', bare: 200 },
@@ -52,7 +53,7 @@ export const CONTRACT: Array<{ method: 'GET' | 'POST'; path: string; sample: str
   { method: 'POST', path: '/api/issuers/credential', sample: '/api/issuers/credential', bare: 401, error: 'issuer.token_invalid' },
   { method: 'POST', path: '/api/ovse/:id/requests', sample: '/api/ovse/ovse:nope/requests', bare: 400, error: 'request.invalid' },
   { method: 'GET', path: '/api/ovse/requests/:rid/object', sample: '/api/ovse/requests/nope/object', bare: 404, error: 'session.unknown' },
-  { method: 'POST', path: '/api/ovse/requests/:rid/response', sample: '/api/ovse/requests/nope/response', bare: 400, error: 'request.invalid' },
+  { method: 'POST', path: '/api/ovse/requests/:rid/response', sample: '/api/ovse/requests/nope/response', bare: 400, error: 'request.invalid', form: true },
   { method: 'GET', path: '/api/ovse/requests/:rid', sample: '/api/ovse/requests/nope', bare: 404, error: 'session.unknown' },
   { method: 'GET', path: '/api/ovse/:id/sessions', sample: '/api/ovse/ovse:nope/sessions', bare: 200 },
   { method: 'POST', path: '/api/scam/request', sample: '/api/scam/request', bare: 200 },

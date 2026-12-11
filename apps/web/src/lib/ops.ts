@@ -1,5 +1,5 @@
 import * as C from '@pratinidhi/core';
-import { api } from './api';
+import { api, directPost } from './api';
 import { log, saveWallet, type StoredCredential, type Wallet } from './store';
 import { getActivity, recordActivity, type ReceiptCheck } from './activity';
 import { registry, cachedRegistry } from './trust';
@@ -141,7 +141,7 @@ export async function share(w: Wallet, r: LoadedRequest, extras: { approvals?: s
     chain: r.onBehalf?.bundle.chain, ...extras,
     selections: r.assessment.plan.map((p, i) => ({ queryId: p.queryId, sdJwt: picked[i]!.sdJwt, claims: p.claims })),
   });
-  const res = await api(r.request.response_uri, { vp_token: vp });
+  const res = await directPost(r.request.response_uri, vp, r.request.state);
   const presentationDigest = await C.sha256b64u(C.canonicalJson(vp));
   const expected: C.ReceiptExpectation = { verifierId: r.request.client_id, service: r.request.purpose.service, presentationDigest };
   let receiptCheck: ReceiptCheck | undefined;

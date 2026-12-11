@@ -39,6 +39,7 @@ describe('service journey: evidence is separate from the service outcome', async
   }
   const present = async (s: Awaited<ReturnType<typeof start>>, creds: Record<string, string>) => call(`/api/ovse/requests/${s.id}/response`, {
     vp_token: await C.buildVpToken({ request: s.request, key: holder.privateKey, now: now(), selections: s.policy.requirements.map((r) => ({ queryId: r.queryId, sdJwt: creds[r.vct]!, claims: r.claims })) }),
+    state: s.request.state,
   });
   const journey = async (rid: string) => (await call(`/api/services/journeys/${rid}`)).json;
   const dim = (j: any, id: string) => j.journey.dimensions.find((d: any) => d.id === id);
@@ -129,7 +130,7 @@ describe('service journey: evidence is separate from the service outcome', async
     const s = await start('bank-passbook');
     const other = await C.generateSigningKey(); // wrong holder key: holder binding fails
     const vp = await C.buildVpToken({ request: s.request, key: other.privateKey, now: now(), selections: [{ queryId: s.policy.requirements[0]!.queryId, sdJwt: aadhaar, claims: s.policy.requirements[0]!.claims }] });
-    expect((await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp })).json.status).toBe('rejected');
+    expect((await call(`/api/ovse/requests/${s.id}/response`, { vp_token: vp, state: s.request.state })).json.status).toBe('rejected');
     const j = await journey(s.id);
     expect(j.journey.stage).toBe('verification-failed');
     expect(j.action).toBeNull();

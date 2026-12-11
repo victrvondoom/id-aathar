@@ -26,7 +26,7 @@ The activity journal saves the latest response successfully observed for each re
 | The demo server returns `journey.unknown` | The previous observation, with an expired/unavailable indication | The request can no longer be read from this demo server. Expiry or a restart does not erase the local observation or the wallet's receipt. |
 | No successful observation has been saved | The known request reference and follow-up choices | There is no saved service outcome to display. A missing observation must not be promoted to success. |
 
-The existing demo server keeps request sessions in memory with a bounded lifetime. My services does not turn those sessions into a durable server history. It also does not install an offline application shell: a page already loaded can show saved records when connectivity fails, and the records remain on the device for a later visit, but opening or reloading the website from a completely offline start still depends on the browser having the application available.
+The existing demo server keeps request sessions in memory with a bounded lifetime. My services does not turn those sessions into a durable server history. The application's production offline shell can reopen the app after a successful online visit has installed and activated its service worker. Saved activity remains local IndexedDB data; the shell caches static application files, never API responses. An initial visit without connectivity or an incomplete shell installation cannot establish offline availability, and reopening a cached app does not make a saved service observation current.
 
 ## Consent receipt checking
 
@@ -80,6 +80,8 @@ A fresh-request link has this form:
 ```
 
 The link contains request identifiers rather than a credential, presentation or receipt token. Opening it only prepares the service plan. Choosing **Review in wallet** creates a new request; choosing **Share these** in the wallet approves a new presentation. Neither opening the activity page nor refreshing a saved request can consume a mandate or repeat a service action.
+
+The presentation uses the application's OID4VP `direct_post` transport: a form-encoded `vp_token` and the signed request's `state`. Receipt expectations bind to the actual presentation object sent; the transport change does not bypass receipt checking or create automatic consent.
 
 The previous request remains visible even if the new attempt succeeds. This is useful for explaining a failed or pending attempt without losing the consent evidence from that attempt. A new attempt is a separate request, not an assertion that the earlier one was cancelled or that the external service deduplicated both attempts.
 
