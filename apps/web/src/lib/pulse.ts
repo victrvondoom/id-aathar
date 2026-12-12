@@ -22,15 +22,16 @@ export function usePulse(intervalMs = 4000): PulseState {
       clearTimeout(timer);
       if (document.visibilityState === 'hidden') return;
       ctrl?.abort();
-      ctrl = new AbortController();
+      const ac = new AbortController();
+      ctrl = ac;
       try {
-        const r = await fetch('/api/pulse', { signal: ctrl.signal, cache: 'no-store' });
+        const r = await fetch('/api/pulse', { signal: ac.signal, cache: 'no-store' });
         const data = C.parsePulse(r.ok ? await r.json() : null);
         if (!live) return;
         if (!data) throw new Error('pulse.invalid');
         setState({ kind: 'live', data, at: Date.now() });
       } catch (e) {
-        if (!live || (e instanceof DOMException && e.name === 'AbortError')) return;
+        if (!live || ac.signal.aborted) return; // superseded or unmounted: a newer request owns the state
         setState((s) => (s.kind === 'live' || s.kind === 'stale' ? { ...s, kind: 'stale' } : { kind: 'unavailable' }));
       }
       if (live) timer = setTimeout(tick, intervalMs);

@@ -142,6 +142,9 @@ export async function createApp(opts: AppOptions) {
   // that performs the event, so the numbers on the home screen are the server's own record, not a demo animation.
   const pulse: Record<C.PulseCounter, number> = Object.fromEntries(C.PULSE_COUNTERS.map((k) => [k, 0])) as Record<C.PulseCounter, number>;
   let pulseSince = now().toISOString();
+  // The home page polls the pulse: its active-letter count (a chain walk per letter) is reused for up to 2 s, and
+  // dropped at once whenever a letter is registered, used or revoked (every such change is logged).
+  let activeCache: { at: number; n: number } | null = null;
   const LOG_PULSE: Partial<Record<string, C.PulseCounter>> = {
     'mandate.registered': 'mandates_granted', 'mandate.revoked': 'mandates_revoked', 'recovery.completed': 'recoveries_completed',
   };
@@ -240,6 +243,7 @@ export async function createApp(opts: AppOptions) {
     const leaf = await C.leafHash(C.utf8(C.canonicalJson({ type, jti: await C.sha256b64u(jti), ts: now().toISOString() })));
     const index = await tlog.append(leaf); // O(log n): only the subtrees this leaf completes are hashed
     logEvents.push({ index, type, jti, ts: now().toISOString() });
+    activeCache = null;
     const counter = LOG_PULSE[type];
     if (counter) pulse[counter] += 1;
     if (logEvents.length > LIMITS.logEventsShown) logEvents.splice(0, logEvents.length - LIMITS.logEventsShown);
@@ -410,7 +414,7 @@ export async function createApp(opts: AppOptions) {
     // The Aadhaar App mints a token per share: one issued within the session's lifetime stands in for a status check.
     const venv = s.uidai ? { ...env(), discardUnrequested: true, allowBearer: uidaiAllowBearer, freshInsteadOfStatus: { maxAgeMs: UIDAI_SESSION_TTL_S * 1000, issuedAt: C.uidaiIssuedAt } } : env();
     try { result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, venv); }
-    catch (e) { s.status = 'pending'; pulse.presentations_refused += 1; throw e; } // a crash in verification must not leave the request stuck in 'processing'
+    catch (e) { s.status = 'pending'; throw e; } // a crash in verification must not leave the request stuck in 'processing'
     // Service planning is a local preview. Only verified issuer claims can satisfy a service policy.
     // Keep this before consumption and receipts: an unmet predicate must never spend a mandate use.
     if (result.ok && s.request.purpose.service) {
@@ -446,7 +450,6 @@ export async function createApp(opts: AppOptions) {
     // A failed attempt (possibly an attacker posting junk to a public request_uri) must not burn the session.
     s.status = result.ok ? 'verified' : 'pending';
     if (!result.ok) { pulse.presentations_refused += 1; return { ...s, status: 'rejected' as const }; }
-    pulse.presentations_verified += 1;
 
     // A bearer presentation has no holder key: its reference is one-off, never a linkable pseudonym.
     const principalRef = await C.sha256b64u(result.principalKeyThumbprint ? `${result.principalKeyThumbprint}|${reg.id}` : `bearer|${result.presentationDigest}|${reg.id}`);
@@ -458,6 +461,7 @@ export async function createApp(opts: AppOptions) {
       outcome: s.meta,
     }, ovseKey[reg.id]!.privateKey, now());
     s.receipt = receipt;
+    pulse.presentations_verified += 1; // counted once the receipt exists, so a failed request never counts
     if (result.actor.kind === 'delegate') {
       const principal = result.actor.chain[0]!.from;
       const parties = new Set([principal, ...result.actor.chain.map((l) => l.from)]);
@@ -906,7 +910,12 @@ export async function createApp(opts: AppOptions) {
     const t = now().getTime() / 1000;
     // Usable right now: every link of its chain unrevoked, in its validity window, awake, and with uses left.
     const usable = (m: MandateRec) => !m.revoked && m.payload.nbf <= t && m.payload.exp > t && isDormant(m) !== true && m.uses < m.payload.caveats.max_uses;
-    const active = [...mandates.values()].filter((m) => { const chain = chainOf(m.payload.jti); return !!chain.length && !chain[0]!.payload.parent && chain.every(usable); }).length;
+    if (!activeCache || nowMs() - activeCache.at >= 2000 || nowMs() < activeCache.at) {
+      let n = 0;
+      for (const m of mandates.values()) { const chain = chainOf(m.payload.jti); if (chain.length && !chain[0]!.payload.parent && chain.every(usable)) n += 1; }
+      activeCache = { at: nowMs(), n };
+    }
+    const active = activeCache.n;
     c.header('cache-control', 'no-store');
     return c.json({
       since: pulseSince, counters: { ...pulse }, active_mandates: active, tree_size: tlog.size,

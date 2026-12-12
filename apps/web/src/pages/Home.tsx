@@ -177,7 +177,7 @@ function PulsePhone() {
         <span className="pop absolute -right-6 top-40 z-20" style={{ ['--d' as string]: '1.3s' }}><span className="glass float block rounded-2xl px-3 py-2 text-sm font-semibold"><span className="text-violet">◌</span> {t('Birth date hidden', 'जन्मतिथि छिपी')}</span></span>
         <span className="pop absolute -left-6 bottom-20 z-20" style={{ ['--d' as string]: '1.7s' }}><span className="glass float block rounded-2xl px-3 py-2 text-sm font-semibold"><span className="text-sindoor">✕</span> {t('Revoked in one tap', 'एक टैप में रद्द')}</span></span>
       </div>
-      <figure className="phone" aria-labelledby="pulse-h" data-testid="trust-pulse" data-state={pulse.kind}>
+      <section className="phone" aria-labelledby="pulse-h" data-testid="trust-pulse" data-state={pulse.kind}>
         <div className="phone-screen">
           <span aria-hidden className="phone-notch" />
           <div className="bg-gradient-to-br from-[#5b35ad] via-violet to-[#2f1a63] px-5 pt-10 pb-5 text-white">
@@ -185,7 +185,7 @@ function PulsePhone() {
               <span aria-hidden className={`inline-block size-2 rounded-full ${pulse.kind === 'live' ? 'pulse-dot bg-[#7ef0d8] text-[#7ef0d8]' : 'bg-white/50'}`} />
               {pulse.kind === 'live' ? t('Live from this server', 'इस सर्वर से लाइव') : pulse.kind === 'stale' ? t('Last reading · reconnecting', 'पिछली जानकारी · फिर जुड़ रहे हैं') : pulse.kind === 'loading' ? t('Connecting…', 'जुड़ रहे हैं…') : t('Live numbers unavailable', 'लाइव आँकड़े उपलब्ध नहीं')}
             </p>
-            <figcaption id="pulse-h" className="mt-1 text-xl font-bold">{t('Trust pulse', 'विश्वास नब्ज़')}</figcaption>
+            <h2 id="pulse-h" className="mt-1 text-xl font-bold">{t('Trust pulse', 'विश्वास नब्ज़')}</h2>
             <p className="text-sm opacity-80">{t('Every number is counted by the server, not drawn by the page.', 'हर आँकड़ा सर्वर गिनता है, पेज नहीं बनाता।')}</p>
           </div>
           <dl className="grid grid-cols-2 gap-2 p-3">
@@ -216,7 +216,7 @@ function PulsePhone() {
             </ol>
           </div>
         </div>
-      </figure>
+      </section>
     </div>
   );
 }

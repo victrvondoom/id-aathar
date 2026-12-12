@@ -47,7 +47,7 @@ export function Shell({ title, subtitle, children, tone = 'violet', hero }: {
           <div className="glass flex shrink-0 items-center gap-1 rounded-2xl p-1" role="group" aria-label={t('Language', 'भाषा')}>
             {(['en', 'hi'] as const).map((l) => (
               <button key={l} onClick={() => setLang(l)} aria-pressed={lang === l}
-                className={`min-h-9 rounded-xl px-3 text-sm font-semibold transition-colors duration-200 ${lang === l ? 'bg-violet text-white shadow-[0_6px_14px_-8px_rgb(74_42_140/0.9)]' : 'text-[#4b4760] hover:bg-white'}`}>
+                className={`min-h-12 rounded-xl px-3 text-sm font-semibold transition-colors duration-200 ${lang === l ? 'bg-violet text-white shadow-[0_6px_14px_-8px_rgb(74_42_140/0.9)]' : 'text-[#4b4760] hover:bg-white'}`}>
                 {l === 'en' ? 'English' : <span className="hi">हिन्दी</span>}
               </button>
             ))}

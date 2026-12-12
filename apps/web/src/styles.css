@@ -101,7 +101,7 @@ a.card:hover, .card.lift:hover {
 
 @layer components {
 /* ------------------------------------------------------------------ navigation */
-.nav-pill { @apply relative inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 text-sm font-semibold text-[#4b4760]; transition: background-color 180ms ease, color 180ms ease; }
+.nav-pill { @apply relative inline-flex min-h-12 items-center gap-1.5 rounded-xl px-3 text-sm font-semibold text-[#4b4760]; transition: background-color 180ms ease, color 180ms ease; }
 .nav-pill:hover { @apply bg-white/80 text-ink; }
 .nav-pill[aria-current='page'] { @apply bg-white text-violet; box-shadow: 0 6px 16px -10px rgb(74 42 140 / 0.6); }
 .nav-scroll { scrollbar-width: none; }
