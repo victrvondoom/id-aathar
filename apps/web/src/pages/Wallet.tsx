@@ -175,9 +175,10 @@ export function WalletPage() {
       })} />}
       {offline && <OfflineSheet w={w} o={offline} onClose={() => setOffline(null)} />}
 
-      <nav className="mb-5 flex gap-2" aria-label={t('Wallet sections', 'वॉलेट भाग')}>
+      <nav className="glass mb-5 inline-flex flex-wrap gap-1 rounded-2xl p-1" aria-label={t('Wallet sections', 'वॉलेट भाग')}>
         {([['home', t('Cards', 'कार्ड')], ['permissions', t('Permission letters', 'अनुमति पत्र')], ['history', t('History', 'इतिहास')]] as const).map(([id, l]) => (
-          <button key={id} onClick={() => setTab(id)} aria-current={tab === id} className={tab === id ? 'btn-primary' : 'btn-ghost'}>{l}</button>
+          <button key={id} onClick={() => setTab(id)} aria-current={tab === id}
+            className={`min-h-11 rounded-xl px-4 font-semibold transition-all duration-300 ${tab === id ? 'bg-violet text-white shadow-[0_8px_18px_-10px_rgb(74_42_140/0.9)]' : 'text-[#4b4760] hover:bg-white'}`}>{l}</button>
         ))}
       </nav>
 
@@ -234,12 +235,12 @@ function AadhaarCard({ sdJwt }: { sdJwt: string }) {
   const ev = (head.evidence ?? []).find((e) => e.type === 'aadhaar_secure_qr');
   const asr = head.assurance;
   return (
-    <article className="card overflow-hidden p-0" aria-label="Aadhaar Verifiable Credential">
-      <div className="flex items-center justify-between bg-gradient-to-r from-[#f4a259] via-white to-[#5aa469] px-5 py-2 text-sm font-semibold">
+    <article className="card vc-card rise overflow-hidden p-0" aria-label="Aadhaar Verifiable Credential">
+      <div className="flex items-center justify-between bg-gradient-to-r from-[#f4a259] via-[#fff7ec] to-[#5aa469] px-5 py-2.5 text-sm font-semibold">
         <span>{t('Aadhaar Verifiable Credential', 'आधार वेरिफ़िएबल क्रेडेंशियल')}</span><span className="chip bg-white/80 text-xs">{t('simulated issuer', 'सिम्युलेटेड')}</span>
       </div>
       <div className="flex gap-4 p-5">
-        <img src={String(c.ResidentImage)} alt="" className="h-28 w-24 rounded-lg border border-line" />
+        <img src={String(c.ResidentImage)} alt="" className="h-28 w-24 rounded-2xl border border-line object-cover shadow-[0_10px_20px_-12px_rgb(30_27_46/0.6)]" />
         <div className="min-w-0">
           <p className="text-xl font-bold">{String(c.ResidentName)}</p>
           {c.LocalResidentName ? <p className="hi text-lg">{String(c.LocalResidentName)}</p> : null}
@@ -260,11 +261,11 @@ function PmjayCard({ sdJwt }: { sdJwt: string }) {
   const { t } = useLang();
   if (!c) return null;
   return (
-    <article className="card border-teal" aria-label="Ayushman card">
-      <p className="label">{t('Ayushman Bharat PM-JAY · simulated NHA issuer', 'आयुष्मान भारत PM-JAY · सिम्युलेटेड')}</p>
+    <article className="card vc-card rise overflow-hidden border-0 bg-gradient-to-br from-[#0e8a7c] via-teal to-[#075c53] text-white shadow-[0_18px_40px_-18px_rgb(11_122_110/0.8)]" aria-label="Ayushman card">
+      <p className="label !text-white/80">{t('Ayushman Bharat PM-JAY · simulated NHA issuer', 'आयुष्मान भारत PM-JAY · सिम्युलेटेड')}</p>
       <p className="mt-1 text-xl font-bold">{String(c.Scheme)}</p>
       <p>{String(c.BeneficiaryName)} · <span className="font-mono">{String(c.PmjayId)}</span></p>
-      <p className="text-teal">{String(c.Coverage)} · {t('valid till', 'मान्य')} {String(c.ValidUntil)}</p>
+      <p className="mt-2 inline-flex rounded-full bg-white/15 px-3 py-1 text-sm font-semibold">{String(c.Coverage)} · {t('valid till', 'मान्य')} {String(c.ValidUntil)}</p>
     </article>
   );
 }
@@ -323,8 +324,8 @@ function ConsentSheet({ w, r, onClose, run, onUpgrade }: { w: W; r: ops.LoadedRe
   useEffect(() => { speak([headline, ...reasons].join(' '), lang); return () => speechSynthesis?.cancel(); }, [headline]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <div className="fixed inset-0 z-20 grid place-items-end bg-ink/50 sm:place-items-center" role="dialog" aria-modal="true" aria-labelledby="kavach-h">
-      <div className={`max-h-[92dvh] w-full max-w-xl overflow-auto rounded-t-3xl border-t-8 bg-white p-6 sm:rounded-3xl border-${tone}`} data-verdict={a.verdict}>
+    <div className="fade-in fixed inset-0 z-40 grid place-items-end bg-ink/50 backdrop-blur-sm sm:place-items-center" role="dialog" aria-modal="true" aria-labelledby="kavach-h">
+      <div className={`sheet sheet-in max-h-[92dvh] w-full max-w-xl overflow-auto border-t-8 bg-white p-6 border-${tone}`} data-verdict={a.verdict}>
         <p className="label">Kavach · {t('consent check', 'सहमति जाँच')}</p>
         <h2 id="kavach-h" className={`mt-1 flex items-start gap-3 text-2xl font-bold text-${tone}`}>
           <span className={`grid size-10 shrink-0 place-items-center rounded-full bg-${tone} text-white`} aria-hidden>{icon}</span>{headline}
@@ -692,8 +693,8 @@ function OfflineSheet({ w, o, onClose }: { w: W; o: ops.OfflineLoaded; onClose: 
   const [img, setImg] = useState('');
   const claims = o.request.dcql_query.credentials[0]!.claims.map((c) => c.path[0]!);
   return (
-    <div role="dialog" aria-label={t('Offline request', 'ऑफ़लाइन अनुरोध')} className="fixed inset-0 z-20 grid place-items-center bg-black/40 p-4">
-      <div className="card max-h-[90vh] w-full max-w-lg overflow-auto">
+    <div role="dialog" aria-label={t('Offline request', 'ऑफ़लाइन अनुरोध')} className="fade-in fixed inset-0 z-40 grid place-items-center bg-ink/50 p-4 backdrop-blur-sm">
+      <div className="card sheet sheet-in max-h-[90vh] w-full max-w-lg overflow-auto bg-white">
         <p className="chip mb-2 bg-violet-soft">📵 {t('No network needed', 'नेटवर्क ज़रूरी नहीं')}</p>
         <h2 className="text-xl font-bold">{lang === 'hi' ? o.shop.name_hi : o.shop.name}</h2>
         <p className="text-teal">✓ {t('Shop device certified by a registered shop (checked on this phone)', 'दुकान का उपकरण पंजीकृत दुकान द्वारा प्रमाणित (इसी फ़ोन पर जाँचा गया)')}</p>

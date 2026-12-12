@@ -32,14 +32,56 @@ export function Ref({ label, v }: { label: string; v: string }) {
   );
 }
 
+/**
+ * The same dimensions as a delivery-style progress rail: filled up to the last finished step, the next open step
+ * highlighted, a failed step in red. Decorative summary of the list below it, which remains the accessible source.
+ */
+export function JourneyTracker({ view }: { view: C.JourneyView }) {
+  const { lang } = useLang();
+  const steps = view.dimensions.filter((d) => d.state !== 'not-applicable');
+  if (steps.length < 2) return null;
+  let lastDone = -1;
+  steps.forEach((d, i) => { if (d.state === 'done') lastDone = i; });
+  const failed = steps.findIndex((d) => d.state === 'failed');
+  const current = failed >= 0 ? failed : steps.findIndex((d, i) => i > lastDone && d.state !== 'done');
+  const reach = failed >= 0 ? failed : current >= 0 ? current : steps.length - 1;
+  const pct = (reach / (steps.length - 1)) * 100;
+  return (
+    <div aria-hidden className="mt-4 rounded-2xl bg-white/70 px-3 pt-4 pb-3" data-testid="journey-tracker" data-reach={reach} data-failed={failed >= 0}>
+      <div className="relative" style={{ marginInline: `calc(50% / ${steps.length})` }}>
+        <span className="rail-track inset-x-0 top-[1.05rem]" />
+        <span className={`rail-fill left-0 top-[1.05rem] ${failed >= 0 ? 'rail-fail' : ''}`} style={{ width: `${pct}%` }} />
+      </div>
+      <ol className="relative grid" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
+        {steps.map((d, i) => {
+          const isCurrent = i === current;
+          const cls = d.state === 'done' ? 'border-teal bg-teal text-white'
+            : d.state === 'failed' ? 'border-sindoor bg-sindoor text-white'
+            : isCurrent ? 'border-violet text-violet' : 'border-[#d9d6e3] text-[#9b97ad]';
+          return (
+            <li key={d.id} className="flex flex-col items-center gap-1.5 text-center">
+              <span className={`rail-node ${cls} ${isCurrent && d.state !== 'failed' ? 'pulse-dot' : ''}`} data-current={isCurrent}>
+                {d.state === 'done' ? '✓' : d.state === 'failed' ? '✕' : i + 1}
+              </span>
+              <span className={`line-clamp-2 px-0.5 text-[11px] leading-tight sm:text-xs ${isCurrent ? 'font-bold text-ink' : 'text-[#6b6780]'}`}>{d.label[lang]}</span>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
 export function DimensionList({ view, testid }: { view: C.JourneyView; testid: string }) {
   const { t, lang } = useLang();
   return (
+    <>
+    <JourneyTracker view={view} />
     <ol className="mt-3 space-y-2" data-testid={testid}>
       {view.dimensions.map((d) => {
         const b = BADGE[d.state];
         return (
-          <li key={d.id} className="rounded-xl border border-line p-3" data-dimension={d.id} data-state={d.state} data-source={d.source ?? 'none'}>
+          <li key={d.id} className="rounded-2xl border border-line/80 bg-white/70 p-3 transition-colors duration-300" data-dimension={d.id} data-state={d.state} data-source={d.source ?? 'none'}>
             <div className="flex flex-wrap items-center gap-2">
               <span className={`chip ${b.cls}`}><span aria-hidden>{b.icon}</span> {lang === 'hi' ? b.hi : b.en}</span>
               <span className="font-semibold">{d.label[lang]}</span>
@@ -51,6 +93,7 @@ export function DimensionList({ view, testid }: { view: C.JourneyView; testid: s
         );
       })}
     </ol>
+    </>
   );
 }
 
