@@ -40,7 +40,7 @@ export function HomePage() {
             <li key={to} className="pop" style={{ ['--d' as string]: `${120 + i * 90}ms` }}>
               <Link to={to} className="card group flex h-full flex-col gap-2 pt-4">
                 <span className="flex items-center gap-3">
-                  <span className="grid size-11 place-items-center rounded-2xl bg-gradient-to-br from-[#6a43c2] to-violet font-bold text-white shadow-[0_10px_20px_-10px_rgb(74_42_140/0.9)] transition-transform duration-300 group-hover:scale-110">{mark}</span>
+                  <span aria-hidden className="grid size-11 place-items-center rounded-2xl bg-gradient-to-br from-[#6a43c2] to-violet font-bold text-white shadow-[0_10px_20px_-10px_rgb(74_42_140/0.9)] transition-transform duration-300 group-hover:scale-110">{mark}</span>
                   <span className="chip bg-violet-soft text-violet">{t('Step', 'चरण')} {i + 1}</span>
                 </span>
                 <h3 className="text-lg font-bold leading-snug">{t(who, hi.split(' — ')[0]!)}</h3>
@@ -198,7 +198,7 @@ function PulsePhone() {
           </dl>
           <div className="px-3 pb-4">
             <p className="px-1 pb-1 text-xs font-semibold uppercase tracking-wide text-[#6b6780]">{t('Transparency log', 'पारदर्शिता लॉग')}{data ? <> · <AnimatedNumber value={data.tree_size} /> {t('entries', 'प्रविष्टियाँ')}</> : null}</p>
-            <ol className="min-h-[9.5rem] space-y-1.5" aria-live="polite">
+            <ol className="min-h-[9.5rem] space-y-1.5">
               {data && data.recent.length === 0 && <li className="rounded-xl bg-white px-3 py-2 text-sm text-[#6b6780]">{t('Nothing yet. Grant a permission letter and watch it arrive here.', 'अभी कुछ नहीं। अनुमति पत्र दें और यहाँ आते देखें।')}</li>}
               {data && keyed(data.recent.slice(0, 4)).map(([key, e]) => {
                 const d = C.describePulseEvent(e.type);

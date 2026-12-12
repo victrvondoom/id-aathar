@@ -66,6 +66,26 @@ describe('trust pulse: aggregate counters from the real code paths', () => {
     expect(after.active_mandates).toBe(1);
   });
 
+  it('letters active: a child whose parent was revoked is not counted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pulse-chain-'));
+    const clock = new Date();
+    const { app } = await createApp({ dataDir: dir, now: () => clock, rateLimit: false });
+    const post = async (path: string, body: unknown) => (await app.request(B + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).status;
+    const active = async () => ((await (await app.request(B + '/api/pulse')).json()) as C.PulseSnapshot).active_mandates;
+    const [kamla, ravi, sahayak] = await Promise.all([C.generateSigningKey(), C.generateSigningKey(), C.generateSigningKey()]);
+    const scope = { claims: { [C.VCT.AADHAAR]: ['ResidentName'] }, purposes: ['pds.ration_collection'], verifier_categories: ['fps'], states: ['RJ'] };
+    const base = { scope, label: 'Ration', validFrom: clock, validUntil: new Date(clock.getTime() + 86400_000), statusBaseUri: `${B}/api/status/mandates`, now: clock };
+    const root = await C.issueMandate({ ...base, delegatorKey: kamla.privateKey, delegatorJwk: kamla.publicJwk, delegateJwk: ravi.publicJwk, delegate: { kind: 'human', name: 'Ravi' },
+      caveats: { max_uses: 2, can_redelegate: true, max_depth: 2, allow_agents: true } });
+    const child = await C.issueMandate({ ...base, delegatorKey: ravi.privateKey, delegatorJwk: ravi.publicJwk, delegateJwk: sahayak.publicJwk, delegate: { kind: 'human', name: 'Meena' },
+      caveats: { max_uses: 1, can_redelegate: false, max_depth: 2, allow_agents: true }, parent: root.payload });
+    expect(await post('/api/status/mandates', { jwt: root.jwt })).toBe(200);
+    expect(await post('/api/status/mandates', { jwt: child.jwt })).toBe(200);
+    expect(await active()).toBe(2);
+    await post('/api/status/mandates/revoke', { jwt: await C.createRevocation({ key: kamla.privateKey, jwk: kamla.publicJwk, mandate: root.payload.jti, now: clock }) });
+    expect(await active()).toBe(0); // the child's own record is unrevoked, but its chain is not usable
+  });
+
   it('a corrupt or older pulse section in the state file is ignored field by field, never trusted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pulse-bad-'));
     let { app } = await createApp({ dataDir: dir, rateLimit: false });

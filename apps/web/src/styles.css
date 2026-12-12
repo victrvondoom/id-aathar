@@ -22,7 +22,7 @@
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-html { font-size: 17px; scroll-behavior: smooth; }
+html { font-size: 17px; scroll-behavior: smooth; scroll-padding-top: 5.5rem; /* clear the sticky header */ }
 body { @apply text-ink font-sans antialiased; background: #f6f4fb; }
 :lang(hi), .hi { font-family: 'Anek Devanagari Variable', 'Anek Latin Variable', sans-serif; }
 /* Large touch targets by default (elderly-first), in the base layer so compact controls can opt out. */
@@ -214,13 +214,13 @@ a.card:hover, .card.lift:hover {
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
+  /* No movement at all: hover lifts, press scales, the tracker's fill and node springs become instant. */
+  *, *::before, *::after { transition-duration: 0s !important; }
+  a.card:hover, .card.lift:hover, [class*='btn']:hover, [class*='btn']:active { transform: none !important; }
   .shimmer { background: #ece9f4; }
 }
 
-/* Viewports taller than any real screen of their width (full-page captures, which grow the viewport to the page):
-   a sticky header and a viewport-sized backdrop would be drawn mid-page, so the header scrolls with the page and the
-   backdrop tints the top only. Desktop widths taller than wide, or phone widths taller than any phone. */
-@media (min-height: 1800px), (min-width: 1000px) and (max-aspect-ratio: 1/1), (max-width: 999px) and (min-height: 1100px) {
-  header.sticky { position: relative; }
-  .ambient { position: absolute; height: 1100px; }
-}
+/* Full-page captures by automated browsers (see main.tsx): the header scrolls with the page and the backdrop tints
+   the top only, so neither is drawn mid-page. Real devices, tablets included, keep the sticky header. */
+html[data-capture] header.sticky { position: relative; }
+html[data-capture] .ambient { position: absolute; height: 1100px; }

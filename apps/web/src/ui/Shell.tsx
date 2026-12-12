@@ -30,7 +30,7 @@ export function Shell({ title, subtitle, children, tone = 'violet', hero }: {
   return (
     <div className="min-h-dvh">
       <div className="ambient" aria-hidden><i /><i /><i /><i /></div>
-      <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-xl focus:bg-white focus:px-4 focus:py-3 focus:shadow-lg">{t('Skip to content', 'सामग्री पर जाएँ')}</a>
+      <a href="#content" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-xl focus:bg-white focus:px-4 focus:py-3 focus:shadow-lg">{t('Skip to content', 'सामग्री पर जाएँ')}</a>
       <header className={`sticky top-0 z-30 transition-[background-color,box-shadow,border-color] duration-300 ${scrolled ? 'glass border-x-0 border-t-0' : 'border-b border-transparent'}`}>
         <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-2.5">
           <Link to="/" className="flex shrink-0 items-center gap-2 font-bold" aria-label="Pratinidhi home">
@@ -54,6 +54,7 @@ export function Shell({ title, subtitle, children, tone = 'violet', hero }: {
           </div>
         </div>
       </header>
+      <div id="content" tabIndex={-1} className="outline-none">
       {hero ?? (
         <div className="mx-auto max-w-6xl px-4 pt-6 pb-2">
           <h1 className={`rise text-3xl font-bold tracking-tight md:text-4xl ${tone === 'ink' ? 'text-ink' : 'gradient-text'}`}>{title}</h1>
@@ -62,6 +63,7 @@ export function Shell({ title, subtitle, children, tone = 'violet', hero }: {
       )}
       <OfflineBanner />
       <main id="main" className="page-enter mx-auto max-w-6xl px-4 py-6">{children}</main>
+      </div>
       <footer className="mx-auto max-w-6xl px-4 pb-10 text-sm text-[#6b6780]">
         <div className="glass flex flex-wrap items-center gap-x-4 gap-y-1 rounded-2xl px-4 py-3">
           <span className="chip bg-haldi-soft text-ink">{t('Demo build', 'डेमो संस्करण')}</span>

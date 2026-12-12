@@ -143,7 +143,7 @@ export async function createApp(opts: AppOptions) {
   const pulse: Record<C.PulseCounter, number> = Object.fromEntries(C.PULSE_COUNTERS.map((k) => [k, 0])) as Record<C.PulseCounter, number>;
   let pulseSince = now().toISOString();
   const LOG_PULSE: Partial<Record<string, C.PulseCounter>> = {
-    'mandate.registered': 'mandates_granted', 'mandate.used': 'mandate_uses', 'mandate.revoked': 'mandates_revoked', 'recovery.completed': 'recoveries_completed',
+    'mandate.registered': 'mandates_granted', 'mandate.revoked': 'mandates_revoked', 'recovery.completed': 'recoveries_completed',
   };
   const agentState: { bundles: C.MandateBundle[]; tasks: unknown[] } = { bundles: [], tasks: [] };
   const issued = new Map<number, { active: boolean; residentId?: string; holderTp: string }>(); // credential status by random index
@@ -438,6 +438,7 @@ export async function createApp(opts: AppOptions) {
         result.checks.push({ id: 'status.consume_failed', ok: false });
       } else {
         for (const m of links) { m.uses += 1; m.consumed.add(result.presentationDigest); await log('mandate.used', m.payload.jti); }
+        pulse.mandate_uses += 1; // one delegated use, however many links its chain has
         result.checks.push({ id: 'use_consumed', ok: true, detail: links.map((m) => `${m.payload.label}: ${m.uses}/${m.payload.caveats.max_uses}`).join('; ') });
       }
     }
@@ -903,7 +904,9 @@ export async function createApp(opts: AppOptions) {
   // Trust pulse: aggregate counters for the home screen. Event types and times only: no jti, DID, name or claim.
   app.get('/api/pulse', async (c) => {
     const t = now().getTime() / 1000;
-    const active = [...mandates.values()].filter((m) => !m.revoked && m.payload.exp > t && !isDormant(m)).length;
+    // Usable right now: every link of its chain unrevoked, in its validity window, awake, and with uses left.
+    const usable = (m: MandateRec) => !m.revoked && m.payload.nbf <= t && m.payload.exp > t && isDormant(m) !== true && m.uses < m.payload.caveats.max_uses;
+    const active = [...mandates.values()].filter((m) => { const chain = chainOf(m.payload.jti); return !!chain.length && !chain[0]!.payload.parent && chain.every(usable); }).length;
     c.header('cache-control', 'no-store');
     return c.json({
       since: pulseSince, counters: { ...pulse }, active_mandates: active, tree_size: tlog.size,
