@@ -24,7 +24,7 @@
     "bench:quick": "tsx bench/run.ts --quick"
   },
   "devDependencies": {
-    "@playwright/test": "^1.63.0",
+    "@playwright/test": "^1.65.2",
     "@types/node": "22.20.7",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
