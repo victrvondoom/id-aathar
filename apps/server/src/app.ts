@@ -10,6 +10,7 @@ import * as C from '@pratinidhi/core';
 import { RESIDENTS } from './residents';
 import { loadKeys, loadUidaiRsaKeys, loadUidaiVcJwks, type ServerKeys } from './keys';
 import { claimsFromSecureQr, loadSecureQrTrust } from './secureqr';
+import { createSimulator } from './simulator';
 import { BoundedMap, clientAddress, hostPolicy, maskMobile, RateLimiter, sameBytes, sixDigitCode } from './security';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -925,6 +926,93 @@ export async function createApp(opts: AppOptions) {
     } satisfies C.PulseSnapshot);
   });
   app.get('/api/status/log', async (c) => c.json({ ...(await treeHead()), events: logEvents.slice(-50).reverse() }));
+
+  // ---------------------------------------------------------------- Control room
+  // One read of the whole network for the live canvas: verifier sessions, open asks, the letter registry and the log.
+  // States, labels, codes and times only. Built fresh from the server's own records on every call.
+  app.get('/api/flow', async (c) => {
+    const t = nowMs();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const live = sessions.live().map(([, s]) => s);
+    const statusOf = (s: Session): C.FlowRequestStatus => s.status === 'verified' ? 'verified' : s.status === 'processing' ? 'checking' : s.result && !s.result.ok ? 'refused' : 'waiting';
+    const sources: C.FlowSource[] = [...ovses.filter((o) => o.categories[0] !== 'issuer' && o.categories[0] !== 'medical_board'), { id: 'scam', name: 'Unregistered requesters', name_hi: 'अपंजीकृत अनुरोधकर्ता', categories: ['unregistered'] } as Pick<C.OvseRegistration, 'id' | 'name' | 'name_hi' | 'categories'>]
+      .map((o) => ({ id: o.id, name: o.name, name_hi: o.name_hi, categories: o.categories, waiting: 0, verified: 0, refused: 0, last_at: null as string | null }));
+    const byId = new Map(sources.map((s) => [s.id, s]));
+    const minutes = new Map<number, C.FlowMinute>();
+    for (const s of live) {
+      const st = statusOf(s);
+      const src = byId.get(s.ovse);
+      if (src) {
+        if (st === 'verified') src.verified += 1; else if (st === 'refused') src.refused += 1; else src.waiting += 1;
+        if (!src.last_at || s.createdAt > Date.parse(src.last_at)) src.last_at = iso(s.createdAt);
+      }
+      const m = Math.floor(s.createdAt / MIN) * MIN;
+      if (t - m > 10 * MIN) continue;
+      const row = minutes.get(m) ?? { minute: iso(m), opened: 0, verified: 0, refused: 0, waiting: 0 };
+      row.opened += 1;
+      if (st === 'verified') row.verified += 1; else if (st === 'refused') row.refused += 1; else row.waiting += 1;
+      minutes.set(m, row);
+    }
+    const requests: C.FlowRequest[] = live.sort((a, b) => b.createdAt - a.createdAt).slice(0, 40).map((s) => {
+      const actor = s.result?.actor;
+      return {
+        ref: s.id.slice(0, 6), source: s.ovse, purpose: s.request.purpose.code, status: statusOf(s),
+        actor: !actor ? null : actor.kind === 'self' ? 'self' : actor.final.kind === 'ai_agent' ? 'agent' : 'delegate',
+        error: s.result && !s.result.ok ? s.result.error?.code ?? 'verify.failed' : null, at: iso(s.createdAt), sim: !!sim?.rids.has(s.id),
+      };
+    });
+    const asksOpen: C.FlowAsk[] = asks.live().map(([, a]) => a).filter((a) => Object.keys(a.answers).length < a.to.length && sessions.get(a.rid)?.status === 'pending')
+      .sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((a) => {
+        const s = sessions.get(a.rid)!, reg = ovses.find((o) => o.id === s.ovse), m = a.mandate ? mandates.get(a.mandate) : undefined;
+        const simAsk = !!sim?.isSimAsk(a.id);
+        return { id: simAsk ? a.id : null, kind: a.kind, label: m?.payload.label ?? '', verifier: reg?.name ?? s.ovse, verifier_hi: reg?.name_hi ?? s.ovse,
+          from: m?.payload.delegate.name ?? 'A family member', purpose: s.request.purpose.code, answered: Object.keys(a.answers).length, of: a.to.length, at: iso(a.createdAt), sim: simAsk };
+      });
+    const ledger: C.FlowLedgerRow[] = logEvents.slice(-60).reverse().map((e) => {
+      const m = mandates.get(e.jti);
+      return { index: e.index, type: e.type, at: e.ts, status: C.ledgerStatus(e.type), label: m?.payload.label ?? null,
+        delegate: m?.payload.delegate.name ?? null, delegate_kind: m?.payload.delegate.kind ?? null, uses: m ? `${m.uses}/${m.payload.caveats.max_uses}` : null };
+    });
+    const ts = t / 1000;
+    let active = 0, revoked = 0, dormant = 0;
+    for (const m of mandates.values()) {
+      if (m.revoked) revoked += 1;
+      if (isDormant(m) === true) dormant += 1;
+      else if (!m.revoked && m.payload.nbf <= ts && m.payload.exp > ts && m.uses < m.payload.caveats.max_uses) active += 1;
+    }
+    const tasks = (agentState.tasks as Array<{ instruction: string; ok: boolean; trace: Array<{ ok: boolean }>; ts?: string }>).slice(-8).reverse()
+      .map((k) => ({ instruction: k.instruction, ok: k.ok, steps: k.trace.length, passed: k.trace.filter((x) => x.ok).length, at: k.ts ?? null }));
+    const head = await treeHead();
+    c.header('cache-control', 'no-store');
+    return c.json({
+      at: iso(t), sources, requests, minutes: [...minutes.values()].sort((a, b) => b.minute.localeCompare(a.minute)), asks: asksOpen, ledger,
+      letters: { active, registered: mandates.size, revoked, dormant },
+      agent: { letters: agentState.bundles.length, tasks },
+      tree: { size: head.tree_size, root: head.root_hash }, counters: { ...pulse },
+      sim: { enabled: demo, ...(sim?.state() ?? { rounds: 0, waiting: 0, open_asks: 0, blocked_on_phone: 0, events: [] }) },
+    } satisfies C.FlowSnapshot);
+  });
+  // Simulated residents (demo only). Each tick drives real wallet traffic through this server's own public API.
+  let sim: ReturnType<typeof createSimulator> | null = null;
+  const simulator = (c: Context) => sim ??= createSimulator({
+    origin: base(c), now,
+    call: async (method, path, json, headers) => {
+      const r = await app.request(new URL(path, base(c)).toString(), { method, headers: { 'content-type': 'application/json', ...headers }, ...(json === undefined ? {} : { body: JSON.stringify(json) }) });
+      const text = await r.text();
+      let parsed: unknown = null;
+      try { parsed = JSON.parse(text); } catch { /* request objects are compact JWTs, not JSON */ }
+      return { status: r.status, json: parsed, text };
+    },
+  });
+  app.post('/api/demo/traffic', async (c) => {
+    demoOnly(); // takes no input: like /api/scam/request, any JSON body is ignored
+    return c.json(await simulator(c).tick());
+  });
+  app.post('/api/demo/traffic/asks/:id', async (c) => {
+    demoOnly();
+    const { decision } = await body(c, z.object({ decision: z.enum(['approve', 'decline']) }).strict());
+    return c.json(await simulator(c).answer(c.req.param('id'), decision));
+  });
   // Proofs anyone can check against a signed tree head: that an entry is in the log (inclusion), and that today's
   // log extends the one seen earlier (consistency), so the registry cannot quietly rewrite or drop history.
   const intParam = (v: string | undefined, name: string) => {

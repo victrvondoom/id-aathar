@@ -7,6 +7,7 @@ const NAV: Array<{ to: string; match: (p: string) => boolean; en: string; hi: st
   { to: '/', match: (p) => p === '/', en: 'Home', hi: 'होम', icon: '◎' },
   { to: '/services', match: (p) => p.startsWith('/services'), en: 'Seva', hi: 'सेवा', icon: '✦' },
   { to: '/activity', match: (p) => p.startsWith('/activity'), en: 'Requests', hi: 'अनुरोध', icon: '↻' },
+  { to: '/live', match: (p) => p.startsWith('/live'), en: 'Control room', hi: 'नियंत्रण कक्ष', icon: '◈' },
   { to: '/wallet/kamla', match: (p) => p.startsWith('/wallet'), en: 'Wallet', hi: 'वॉलेट', icon: '▣' },
   { to: '/ovse', match: (p) => p.startsWith('/ovse'), en: 'Desk', hi: 'डेस्क', icon: '⌂' },
   { to: '/raksha', match: (p) => p.startsWith('/raksha'), en: 'Raksha', hi: 'रक्षा', icon: '⛨' },

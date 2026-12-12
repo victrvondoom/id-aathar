@@ -225,3 +225,71 @@ a.card:hover, .card.lift:hover {
    the top only, so neither is drawn mid-page. Real devices, tablets included, keep the sticky header. */
 html[data-capture] header.sticky { position: relative; }
 html[data-capture] .ambient { position: absolute; height: 1100px; }
+
+/* ------------------------------------------------------------------ control room (live operations canvas) */
+@layer components {
+/* The canvas uses the whole window width, not the page's reading column. */
+.flow-bleed { margin-inline: calc(50% - 50vw + 12px); }
+@media (min-width: 1500px) { .flow-bleed { margin-inline: calc(50% - 720px); } }
+.flow-viewport {
+  @apply relative overflow-hidden rounded-3xl border border-[#e3e0ec] outline-none;
+  height: max(560px, calc(100dvh - 15rem));
+  touch-action: none; cursor: grab;
+  background-color: #f7f6f2;
+  background-image: radial-gradient(rgb(30 27 46 / 0.13) 1px, transparent 1.2px);
+  background-size: 14px 14px;
+  box-shadow: 0 1px 0 #fff inset, 0 20px 50px -30px rgb(74 42 140 / 0.35);
+}
+.flow-viewport:active { cursor: grabbing; }
+.flow-viewport:focus-visible { outline: 3px solid var(--color-violet); outline-offset: 3px; }
+.flow-node {
+  @apply flex w-full min-w-0 flex-col overflow-hidden rounded-2xl border bg-white;
+  border-color: #e5e2ec;
+  box-shadow: 0 1px 0 #fff inset, 0 1px 3px rgb(30 27 46 / 0.05), 0 16px 34px -22px rgb(30 27 46 / 0.3);
+  cursor: default;
+}
+.flow-node-head { @apply flex items-center gap-2 px-4 pt-3 pb-2; }
+.flow-node-orange { border-color: rgb(232 99 26 / 0.35); }
+.flow-orange-head { @apply flex items-center gap-2 px-4 py-2.5 text-white; background: linear-gradient(135deg, #f0883a 0%, #e8631a 60%, #d4560f 100%); }
+.flow-node-green > .flow-node-head { @apply text-white; background: linear-gradient(135deg, #12907f 0%, #0b7a6e 60%, #086056 100%); padding-bottom: 0.6rem; margin-bottom: 0.5rem; }
+.flow-mini-btn { @apply inline-flex min-h-8 items-center gap-1 rounded-lg border border-[#e3e0ec] bg-white px-2.5 text-xs font-semibold text-ink hover:border-violet/40 disabled:opacity-50; }
+.flow-zoom { @apply grid min-h-9 min-w-9 place-items-center rounded-lg text-lg font-semibold text-ink hover:bg-[#f1eff6]; }
+.flow-spin { @apply inline-block size-3 rounded-full border-2 border-current border-r-transparent; }
+
+/* The ledger reads as a spreadsheet: gridlines, row numbers, coloured rows. */
+.flow-sheet { border-collapse: collapse; font-size: 12.5px; }
+.flow-sheet th, .flow-sheet td { @apply border border-[#eceaf2] px-2 py-1 text-left whitespace-nowrap; }
+.flow-sheet thead th { @apply sticky top-0 z-[1] bg-[#f8f7fb] text-[11px] font-semibold text-[#4b4760]; }
+.flow-sheet thead tr:nth-child(2) th { top: 23px; }
+.flow-sheet tbody th { @apply bg-[#f8f7fb] text-center text-[11px]; }
+.flow-sheet tbody tr { cursor: pointer; }
+.flow-sheet tbody tr:focus-visible { outline: 2px solid var(--color-violet); outline-offset: -2px; }
+.flow-row-granted td { background: #fffdf3; }
+.flow-row-used td { background: #f2faf8; }
+.flow-row-void td { background: #fdecec; color: #9e1d23; }
+.flow-row-void td:nth-child(5) { text-decoration: line-through; }
+.flow-row-woke td { background: var(--color-violet-soft); }
+
+.flow-tile { @apply h-full rounded-xl border px-3 py-2 shadow-sm; }
+.flow-tile-wait { @apply border-[#e3e0ec] bg-white text-ink; }
+.flow-tile-ok { @apply border-transparent text-white; background: linear-gradient(140deg, #14937f, #0b7a6e 55%, #086056); box-shadow: 0 10px 22px -14px rgb(11 122 110 / 0.9); }
+.flow-tile-bad { @apply border-sindoor/30 bg-sindoor-soft text-[#8f1b20]; }
+
+.flow-edge-label { font: 600 12px var(--font-sans); fill: #8a8699; paint-order: stroke; stroke: #f7f6f2; stroke-width: 5px; }
+.flow-stack-arrow { @apply relative mx-auto my-1 grid h-12 w-px place-items-center bg-[#c9c4d8]; }
+.flow-stack-arrow > span { @apply absolute left-3 whitespace-nowrap text-xs font-semibold text-[#8a8699]; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .flow-spin { animation: flow-spin 0.8s linear infinite; }
+  @keyframes flow-spin { to { transform: rotate(360deg); } }
+  /* An edge that carried something in the last few seconds runs: its dashes flow toward the receiver. */
+  .flow-edge-hot { stroke-dasharray: 7 7; stroke-opacity: 0.95; stroke-width: 2.4px; animation: flow-dash 0.9s linear infinite; }
+  @keyframes flow-dash { to { stroke-dashoffset: -14; } }
+  .flow-packet { filter: drop-shadow(0 0 6px currentColor); }
+  .flow-row-new td { animation: flow-flash 2.6s ease-out both; }
+  @keyframes flow-flash { from { background-color: #c9f1e9; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  .flow-edge-hot { stroke-opacity: 0.95; stroke-width: 2.4px; }
+}
