@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 
 const reduced = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -34,7 +34,8 @@ export function KineticText({ text, className, start = 0 }: { text: string; clas
     <span className={className}>
       <span className="sr-only">{text}</span>
       {words.map((w, i) => (
-        <span key={`${w}-${i}`} aria-hidden className="word" style={{ ['--i' as string]: i + start }}>{w}{i < words.length - 1 ? ' ' : ''}</span>
+        // An ordinary space between the spans (not inside them): kept between inline-blocks, and the line can still wrap.
+        <Fragment key={`${w}-${i}`}><span aria-hidden className="word" style={{ ['--i' as string]: i + start }}>{w}</span>{i < words.length - 1 ? ' ' : ''}</Fragment>
       ))}
     </span>
   );

@@ -38,7 +38,8 @@ const EVENT_LABELS: Record<string, { en: string; hi: string; tone: 'grant' | 'us
 
 /** A readable label for a transparency-log event type; unknown types are shown as they are, never dropped. */
 export function describePulseEvent(type: string): { en: string; hi: string; tone: 'grant' | 'use' | 'revoke' | 'guard' } {
-  return EVENT_LABELS[type] ?? { en: type, hi: type, tone: 'guard' };
+  // Own keys only: 'constructor' or '__proto__' must fall back like any other unknown type.
+  return Object.hasOwn(EVENT_LABELS, type) ? EVENT_LABELS[type]! : { en: type, hi: type, tone: 'guard' };
 }
 
 /** Narrows an untrusted JSON value to a PulseSnapshot, or returns null. */
@@ -48,7 +49,8 @@ export function parsePulse(v: unknown): PulseSnapshot | null {
   const c = o.counters as Record<string, unknown> | undefined;
   if (typeof o.since !== 'string' || !c || typeof c !== 'object') return null;
   if (!PULSE_COUNTERS.every((k) => Number.isSafeInteger(c[k]) && (c[k] as number) >= 0)) return null;
-  if (!Number.isSafeInteger(o.active_mandates) || !Number.isSafeInteger(o.tree_size) || !Array.isArray(o.recent)) return null;
+  const count = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0;
+  if (!count(o.active_mandates) || !count(o.tree_size) || !Array.isArray(o.recent)) return null;
   const recent = o.recent.filter((e): e is PulseEvent => !!e && typeof e === 'object' && typeof (e as PulseEvent).type === 'string' && typeof (e as PulseEvent).ts === 'string').slice(0, 20);
   return { since: o.since, counters: Object.fromEntries(PULSE_COUNTERS.map((k) => [k, c[k] as number])) as Record<PulseCounter, number>, active_mandates: o.active_mandates as number, tree_size: o.tree_size as number, recent };
 }

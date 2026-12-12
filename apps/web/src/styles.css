@@ -125,6 +125,7 @@ a.card:hover, .card.lift:hover {
 .rail { @apply relative grid gap-2; }
 .rail-track { @apply absolute h-1 rounded-full bg-[#e6e2f0]; }
 .rail-fill { @apply absolute h-1 rounded-full; background: linear-gradient(90deg, #4a2a8c, #0b7a6e); transition: width 900ms var(--ease-out-soft); }
+.rail-fill.rail-fail { background: var(--color-sindoor); } /* a failed journey's rail is red end to end, not the gradient */
 .rail-node { @apply relative z-10 grid size-9 place-items-center rounded-full border-2 bg-white text-sm font-bold; transition: background-color 400ms ease, border-color 400ms ease, color 400ms ease, transform 400ms var(--ease-spring); }
 
 /* ------------------------------------------------------------------ the one bold element: the mandate as stamp paper */

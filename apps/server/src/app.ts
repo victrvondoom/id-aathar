@@ -893,9 +893,11 @@ export async function createApp(opts: AppOptions) {
     if (!target) throw new C.ProtocolError('status.unknown');
     // The delegator of this link, or anyone above it in the chain, may revoke.
     if (!chainOf(payload.mandate).some((m) => m.payload.iss === payload.iss)) throw new C.ProtocolError('status.not_authorised', 'Only the grantor or an ancestor can revoke');
+    const descendants = [...mandates.values()].filter((m) => chainOf(m.payload.jti).includes(target));
+    // Revoking twice is a no-op: one letter is one log entry, one count and one round of notices.
+    if (target.revoked) return c.json({ revoked: target.payload.jti, cascaded_to: descendants.length - 1, ...(await treeHead()) });
     target.revoked = true; target.revokedBy = payload.iss;
     await log('mandate.revoked', target.payload.jti);
-    const descendants = [...mandates.values()].filter((m) => chainOf(m.payload.jti).includes(target));
     for (const m of descendants) notify(m.payload.sub, 'mandate.revoked', { label: m.payload.label, by: target.payload.iss === payload.iss ? 'grantor' : 'principal' });
     return c.json({ revoked: target.payload.jti, cascaded_to: descendants.length - 1, ...(await treeHead()) });
   });

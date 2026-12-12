@@ -24,14 +24,19 @@ export function usePulse(intervalMs = 4000): PulseState {
       ctrl?.abort();
       const ac = new AbortController();
       ctrl = ac;
+      // A reading that hangs (headers or body) is abandoned after 8 s and counted as a failure, so polling goes on.
+      let timedOut = false;
+      const deadline = setTimeout(() => { timedOut = true; ac.abort(); }, 8000);
       try {
         const r = await fetch('/api/pulse', { signal: ac.signal, cache: 'no-store' });
         const data = C.parsePulse(r.ok ? await r.json() : null);
+        clearTimeout(deadline);
         if (!live) return;
         if (!data) throw new Error('pulse.invalid');
         setState({ kind: 'live', data, at: Date.now() });
       } catch (e) {
-        if (!live || ac.signal.aborted) return; // superseded or unmounted: a newer request owns the state
+        clearTimeout(deadline);
+        if (!live || (ac.signal.aborted && !timedOut)) return; // superseded or unmounted: a newer request owns the state
         setState((s) => (s.kind === 'live' || s.kind === 'stale' ? { ...s, kind: 'stale' } : { kind: 'unavailable' }));
       }
       if (live) timer = setTimeout(tick, intervalMs);

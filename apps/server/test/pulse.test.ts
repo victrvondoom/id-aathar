@@ -84,6 +84,12 @@ describe('trust pulse: aggregate counters from the real code paths', () => {
     expect(await active()).toBe(2);
     await post('/api/status/mandates/revoke', { jwt: await C.createRevocation({ key: kamla.privateKey, jwk: kamla.publicJwk, mandate: root.payload.jti, now: clock }) });
     expect(await active()).toBe(0); // the child's own record is unrevoked, but its chain is not usable
+    // Revoking the same letter again changes nothing: no second log entry, no second count.
+    const before = (await (await app.request(B + '/api/pulse')).json()) as C.PulseSnapshot;
+    expect(await post('/api/status/mandates/revoke', { jwt: await C.createRevocation({ key: kamla.privateKey, jwk: kamla.publicJwk, mandate: root.payload.jti, now: clock }) })).toBe(200);
+    const again = (await (await app.request(B + '/api/pulse')).json()) as C.PulseSnapshot;
+    expect(again.counters.mandates_revoked).toBe(1);
+    expect(again.tree_size).toBe(before.tree_size);
   });
 
   it('a corrupt or older pulse section in the state file is ignored field by field, never trusted', async () => {
@@ -110,7 +116,7 @@ describe('parsePulse', () => {
   const ok = { since: '2026-12-12T00:00:00.000Z', counters: Object.fromEntries(C.PULSE_COUNTERS.map((k) => [k, 1])), active_mandates: 0, tree_size: 0, recent: [] };
   it('accepts a well-formed snapshot and rejects malformed ones', () => {
     expect(C.parsePulse(ok)).toEqual(ok);
-    for (const bad of [null, 1, 'x', {}, { ...ok, since: 1 }, { ...ok, counters: { ...ok.counters, mandate_uses: -1 } }, { ...ok, tree_size: 1.2 }, { ...ok, recent: 'no' }]) expect(C.parsePulse(bad)).toBeNull();
+    for (const bad of [null, 1, 'x', {}, { ...ok, since: 1 }, { ...ok, counters: { ...ok.counters, mandate_uses: -1 } }, { ...ok, tree_size: 1.2 }, { ...ok, tree_size: -1 }, { ...ok, active_mandates: -1 }, { ...ok, recent: 'no' }]) expect(C.parsePulse(bad)).toBeNull();
   });
   it('drops malformed recent events and keeps at most 20', () => {
     const recent = [{ type: 'mandate.used', ts: 'x' }, { type: 3 }, null, ...Array.from({ length: 30 }, () => ({ type: 'a', ts: 'b' }))];
@@ -119,5 +125,6 @@ describe('parsePulse', () => {
   it('labels known event types and keeps unknown ones visible', () => {
     expect(C.describePulseEvent('mandate.revoked').tone).toBe('revoke');
     expect(C.describePulseEvent('future.event').en).toBe('future.event');
+    for (const inherited of ['constructor', '__proto__', 'toString']) expect(C.describePulseEvent(inherited)).toEqual({ en: inherited, hi: inherited, tone: 'guard' });
   });
 });

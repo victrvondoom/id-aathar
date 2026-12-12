@@ -50,7 +50,7 @@ export function JourneyTracker({ view }: { view: C.JourneyView }) {
     <div aria-hidden className="mt-4 rounded-2xl bg-white/70 px-3 pt-4 pb-3" data-testid="journey-tracker" data-reach={reach} data-failed={failed >= 0}>
       <div className="relative" style={{ marginInline: `calc(50% / ${steps.length})` }}>
         <span className="rail-track inset-x-0 top-[1.05rem]" />
-        <span className={`rail-fill left-0 top-[1.05rem] ${failed >= 0 ? '!bg-sindoor' : ''}`} style={{ width: `${pct}%` }} />
+        <span className={`rail-fill left-0 top-[1.05rem] ${failed >= 0 ? 'rail-fail' : ''}`} style={{ width: `${pct}%` }} />
       </div>
       <ol className="relative grid" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
         {steps.map((d, i) => {
