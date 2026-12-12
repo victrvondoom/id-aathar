@@ -226,70 +226,65 @@ a.card:hover, .card.lift:hover {
 html[data-capture] header.sticky { position: relative; }
 html[data-capture] .ambient { position: absolute; height: 1100px; }
 
-/* ------------------------------------------------------------------ control room (live operations canvas) */
+/* ------------------------------------------------------------------ control room (operations console) */
 @layer components {
-/* The canvas uses the whole window width, not the page's reading column. */
-.flow-bleed { margin-inline: calc(50% - 50vw + 12px); }
-@media (min-width: 1500px) { .flow-bleed { margin-inline: calc(50% - 720px); } }
-.flow-viewport {
-  @apply relative overflow-hidden rounded-3xl border border-[#e3e0ec] outline-none;
-  height: max(560px, calc(100dvh - 15rem));
-  touch-action: none; cursor: grab;
-  background-color: #f7f6f2;
-  background-image: radial-gradient(rgb(30 27 46 / 0.13) 1px, transparent 1.2px);
-  background-size: 14px 14px;
-  box-shadow: 0 1px 0 #fff inset, 0 20px 50px -30px rgb(74 42 140 / 0.35);
+/* The console uses up to 1440px, wider than the page's reading column. */
+.cr-bleed { margin-inline: calc(50% - 50vw + 12px); }
+@media (min-width: 1500px) { .cr-bleed { margin-inline: calc(50% - 720px); } }
+.cr-panel { @apply rounded-xl border border-[#e4e1ec] bg-white; }
+.cr-attn { border-color: rgb(217 154 14 / 0.55); box-shadow: inset 3px 0 0 var(--color-haldi); }
+.cr-panel-head { @apply flex flex-wrap items-baseline gap-x-4 gap-y-1 px-5 pt-4 pb-3; }
+.cr-panel-head h2 { @apply text-base font-semibold text-ink; }
+.cr-meta { @apply ml-auto text-sm text-[#5d5972]; }
+.cr-btn { @apply inline-flex min-h-10 items-center justify-center rounded-lg border border-[#d9d6e3] bg-white px-4 text-sm font-semibold text-ink hover:bg-[#f7f6fa] disabled:cursor-not-allowed disabled:opacity-50; }
+.cr-btn-primary { @apply border-violet bg-violet text-white hover:bg-[#3d2275]; }
+.cr-link { @apply min-h-8 rounded text-sm font-semibold text-violet underline decoration-violet/30 underline-offset-2 hover:decoration-violet disabled:text-[#5d5972] disabled:no-underline; }
+.cr-select { @apply min-h-9 rounded-lg border border-[#d9d6e3] bg-white px-2 text-sm text-ink; }
+.cr-seg { @apply inline-flex rounded-lg border border-[#d9d6e3] p-0.5; }
+.cr-seg > button { @apply min-h-8 rounded-md px-3 text-sm font-semibold text-[#5d5972] hover:text-ink; }
+.cr-seg > button[aria-pressed='true'] { @apply bg-[#efecf6] text-ink; }
+.cr-tabs { @apply flex gap-1 overflow-x-auto border-b border-[#e4e1ec] px-3; }
+.cr-tabs > button { @apply -mb-px flex min-h-12 shrink-0 items-center gap-2 border-b-2 border-transparent px-3 text-[15px] font-semibold text-[#5d5972] hover:text-ink; }
+.cr-tabs > button[aria-selected='true'] { @apply border-violet text-ink; }
+.cr-count { @apply rounded-full bg-[#f1eff6] px-2 text-xs font-semibold tabular-nums text-[#5d5972]; }
+.cr-scroll { @apply max-h-[34rem] overflow-auto border-t border-[#efedf4]; }
+.cr-table { @apply w-full border-collapse text-left text-[14.5px]; }
+.cr-table thead th { @apply sticky top-0 z-[1] border-b border-[#e4e1ec] bg-[#faf9fc] px-4 py-2.5 text-[13px] font-semibold whitespace-nowrap text-[#5d5972]; }
+.cr-table td { @apply border-b border-[#efedf4] px-4 py-3 align-top; }
+.cr-row { cursor: pointer; }
+.cr-row:hover td { background: #faf9fc; }
+.cr-row[aria-expanded='true'] td { background: #f6f4fb; border-bottom-color: transparent; }
+.cr-row:focus-visible { outline: 2px solid var(--color-violet); outline-offset: -2px; border-radius: 0; }
+.cr-detail td { @apply bg-[#f6f4fb] px-4 pb-4 pt-0; }
+.cr-detail dt { @apply text-[13px] text-[#5d5972]; }
+.cr-detail dd { @apply text-sm text-ink; }
+.cr-badge { @apply inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[13px] font-semibold whitespace-nowrap; }
+.cr-badge-ok { @apply bg-teal-soft text-teal; }
+.cr-badge-bad { @apply bg-sindoor-soft text-[#9e1d23]; }
+.cr-badge-wait { @apply bg-haldi-soft text-[#7a5400]; }
+.cr-badge-plain { @apply bg-[#f1eff6] text-[#4b4760]; }
+.cr-sim { @apply ml-2 inline-block rounded border border-[#d9d6e3] px-1.5 text-[12px] font-medium text-[#5d5972]; }
+.cr-foot { @apply truncate border-t border-[#e4e1ec] bg-[#faf9fc] px-5 py-2.5 text-sm text-[#4b4760]; }
+.cr-axis { font: 500 11px var(--font-sans); fill: #6b6780; }
+.cr-tip { @apply pointer-events-none absolute top-0 z-10 w-max -translate-x-1/2 rounded-lg border border-[#e4e1ec] bg-white px-3 py-2 text-[13px] shadow-lg; }
+
+/* Phones: each table row becomes a labelled block. */
+@media (max-width: 639px) {
+  .cr-table thead { @apply sr-only; }
+  .cr-table, .cr-table tbody, .cr-table tr, .cr-table td { display: block; }
+  .cr-table tr { @apply border-b border-[#efedf4] px-4 py-3; }
+  .cr-table td { @apply grid grid-cols-[7.5rem_minmax(0,1fr)] gap-2 border-0 p-0 py-0.5 text-left; }
+  .cr-table td::before { content: attr(data-label); @apply text-[13px] text-[#5d5972]; }
+  .cr-detail td { display: block; }
+  .cr-detail td::before { content: none; }
+  .cr-scroll { max-height: none; }
 }
-.flow-viewport:active { cursor: grabbing; }
-.flow-viewport:focus-visible { outline: 3px solid var(--color-violet); outline-offset: 3px; }
-.flow-node {
-  @apply flex w-full min-w-0 flex-col overflow-hidden rounded-2xl border bg-white;
-  border-color: #e5e2ec;
-  box-shadow: 0 1px 0 #fff inset, 0 1px 3px rgb(30 27 46 / 0.05), 0 16px 34px -22px rgb(30 27 46 / 0.3);
-  cursor: default;
 }
-.flow-node-head { @apply flex items-center gap-2 px-4 pt-3 pb-2; }
-.flow-node-orange { border-color: rgb(232 99 26 / 0.35); }
-.flow-orange-head { @apply flex items-center gap-2 px-4 py-2.5 text-white; background: linear-gradient(135deg, #f0883a 0%, #e8631a 60%, #d4560f 100%); }
-.flow-node-green > .flow-node-head { @apply text-white; background: linear-gradient(135deg, #12907f 0%, #0b7a6e 60%, #086056 100%); padding-bottom: 0.6rem; margin-bottom: 0.5rem; }
-.flow-mini-btn { @apply inline-flex min-h-8 items-center gap-1 rounded-lg border border-[#e3e0ec] bg-white px-2.5 text-xs font-semibold text-ink hover:border-violet/40 disabled:opacity-50; }
-.flow-zoom { @apply grid min-h-9 min-w-9 place-items-center rounded-lg text-lg font-semibold text-ink hover:bg-[#f1eff6]; }
-.flow-spin { @apply inline-block size-3 rounded-full border-2 border-current border-r-transparent; }
-
-/* The ledger reads as a spreadsheet: gridlines, row numbers, coloured rows. */
-.flow-sheet { border-collapse: collapse; font-size: 12.5px; }
-.flow-sheet th, .flow-sheet td { @apply border border-[#eceaf2] px-2 py-1 text-left whitespace-nowrap; }
-.flow-sheet thead th { @apply sticky top-0 z-[1] bg-[#f8f7fb] text-[11px] font-semibold text-[#4b4760]; }
-.flow-sheet thead tr:nth-child(2) th { top: 23px; }
-.flow-sheet tbody th { @apply bg-[#f8f7fb] text-center text-[11px]; }
-.flow-sheet tbody tr { cursor: pointer; }
-.flow-sheet tbody tr:focus-visible { outline: 2px solid var(--color-violet); outline-offset: -2px; }
-.flow-row-granted td { background: #fffdf3; }
-.flow-row-used td { background: #f2faf8; }
-.flow-row-void td { background: #fdecec; color: #9e1d23; }
-.flow-row-void td:nth-child(5) { text-decoration: line-through; }
-.flow-row-woke td { background: var(--color-violet-soft); }
-
-.flow-tile { @apply h-full rounded-xl border px-3 py-2 shadow-sm; }
-.flow-tile-wait { @apply border-[#e3e0ec] bg-white text-ink; }
-.flow-tile-ok { @apply border-transparent text-white; background: linear-gradient(140deg, #14937f, #0b7a6e 55%, #086056); box-shadow: 0 10px 22px -14px rgb(11 122 110 / 0.9); }
-.flow-tile-bad { @apply border-sindoor/30 bg-sindoor-soft text-[#8f1b20]; }
-
-.flow-edge-label { font: 600 12px var(--font-sans); fill: #8a8699; paint-order: stroke; stroke: #f7f6f2; stroke-width: 5px; }
-.flow-stack-arrow { @apply relative mx-auto my-1 grid h-12 w-px place-items-center bg-[#c9c4d8]; }
-.flow-stack-arrow > span { @apply absolute left-3 whitespace-nowrap text-xs font-semibold text-[#8a8699]; }
-}
-
+/* One motion only: a row that arrived with the latest update is tinted, then settles. */
 @media (prefers-reduced-motion: no-preference) {
-  .flow-spin { animation: flow-spin 0.8s linear infinite; }
-  @keyframes flow-spin { to { transform: rotate(360deg); } }
-  /* An edge that carried something in the last few seconds runs: its dashes flow toward the receiver. */
-  .flow-edge-hot { stroke-dasharray: 7 7; stroke-opacity: 0.95; stroke-width: 2.4px; animation: flow-dash 0.9s linear infinite; }
-  @keyframes flow-dash { to { stroke-dashoffset: -14; } }
-  .flow-packet { filter: drop-shadow(0 0 6px currentColor); }
-  .flow-row-new td { animation: flow-flash 2.6s ease-out both; }
-  @keyframes flow-flash { from { background-color: #c9f1e9; } }
+  .cr-new td { animation: cr-arrive 2.4s ease-out both; }
+  @keyframes cr-arrive { from { background-color: #fbf0d4; } }
 }
 @media (prefers-reduced-motion: reduce) {
-  .flow-edge-hot { stroke-opacity: 0.95; stroke-width: 2.4px; }
+  .cr-new td { background-color: #fdf7e6; }
 }
