@@ -138,6 +138,13 @@ export async function createApp(opts: AppOptions) {
   const inbox = new BoundedMap<string, InboxItem[]>({ max: LIMITS.inbox.dids, ttlMs: LIMITS.inbox.ttlMs, weigh: (l) => l.length, maxWeight: LIMITS.inbox.total, now: nowMs });
   const tlog = new C.MerkleLog();
   const logEvents: Array<{ index: number; type: string; jti: string; ts: string }> = [];
+  // Trust pulse: durable, whole-system aggregate counters (no per-person data). Each is incremented on the one code path
+  // that performs the event, so the numbers on the home screen are the server's own record, not a demo animation.
+  const pulse: Record<C.PulseCounter, number> = Object.fromEntries(C.PULSE_COUNTERS.map((k) => [k, 0])) as Record<C.PulseCounter, number>;
+  let pulseSince = now().toISOString();
+  const LOG_PULSE: Partial<Record<string, C.PulseCounter>> = {
+    'mandate.registered': 'mandates_granted', 'mandate.used': 'mandate_uses', 'mandate.revoked': 'mandates_revoked', 'recovery.completed': 'recoveries_completed',
+  };
   const agentState: { bundles: C.MandateBundle[]; tasks: unknown[] } = { bundles: [], tasks: [] };
   const issued = new Map<number, { active: boolean; residentId?: string; holderTp: string }>(); // credential status by random index
   const statusBits = C.newStatusBits(); // IETF Token Status List: 1 = revoked/suspended
@@ -233,6 +240,8 @@ export async function createApp(opts: AppOptions) {
     const leaf = await C.leafHash(C.utf8(C.canonicalJson({ type, jti: await C.sha256b64u(jti), ts: now().toISOString() })));
     const index = await tlog.append(leaf); // O(log n): only the subtrees this leaf completes are hashed
     logEvents.push({ index, type, jti, ts: now().toISOString() });
+    const counter = LOG_PULSE[type];
+    if (counter) pulse[counter] += 1;
     if (logEvents.length > LIMITS.logEventsShown) logEvents.splice(0, logEvents.length - LIMITS.logEventsShown);
     return index;
   }
@@ -401,7 +410,7 @@ export async function createApp(opts: AppOptions) {
     // The Aadhaar App mints a token per share: one issued within the session's lifetime stands in for a status check.
     const venv = s.uidai ? { ...env(), discardUnrequested: true, allowBearer: uidaiAllowBearer, freshInsteadOfStatus: { maxAgeMs: UIDAI_SESSION_TTL_S * 1000, issuedAt: C.uidaiIssuedAt } } : env();
     try { result = await C.verifyPresentation(vp, s.request, { id: reg.id, categories: reg.categories, state: reg.state }, venv); }
-    catch (e) { s.status = 'pending'; throw e; } // a crash in verification must not leave the request stuck in 'processing'
+    catch (e) { s.status = 'pending'; pulse.presentations_refused += 1; throw e; } // a crash in verification must not leave the request stuck in 'processing'
     // Service planning is a local preview. Only verified issuer claims can satisfy a service policy.
     // Keep this before consumption and receipts: an unmet predicate must never spend a mandate use.
     if (result.ok && s.request.purpose.service) {
@@ -435,7 +444,8 @@ export async function createApp(opts: AppOptions) {
     s.result = result;
     // A failed attempt (possibly an attacker posting junk to a public request_uri) must not burn the session.
     s.status = result.ok ? 'verified' : 'pending';
-    if (!result.ok) return { ...s, status: 'rejected' as const };
+    if (!result.ok) { pulse.presentations_refused += 1; return { ...s, status: 'rejected' as const }; }
+    pulse.presentations_verified += 1;
 
     // A bearer presentation has no holder key: its reference is one-off, never a linkable pseudonym.
     const principalRef = await C.sha256b64u(result.principalKeyThumbprint ? `${result.principalKeyThumbprint}|${reg.id}` : `bearer|${result.presentationDigest}|${reg.id}`);
@@ -742,6 +752,7 @@ export async function createApp(opts: AppOptions) {
       });
       credentials.push({ credential });
     }
+    pulse.credentials_issued += credentials.length;
     return c.json({ credentials });
   });
 
@@ -888,6 +899,16 @@ export async function createApp(opts: AppOptions) {
     if (!m) return c.json({ error: 'status.unknown', message: 'Not found' }, 404);
     const chain = chainOf(m.payload.jti);
     return c.json({ jti: m.payload.jti, revoked: chain.some((x) => x.revoked), uses: m.uses, max_uses: m.payload.caveats.max_uses, exp: m.payload.exp, dormant: chain.map(isDormant).some((d) => d === true) ? true : chain.some((x) => x.payload.caveats.activation) ? false : undefined });
+  });
+  // Trust pulse: aggregate counters for the home screen. Event types and times only: no jti, DID, name or claim.
+  app.get('/api/pulse', async (c) => {
+    const t = now().getTime() / 1000;
+    const active = [...mandates.values()].filter((m) => !m.revoked && m.payload.exp > t && !isDormant(m)).length;
+    c.header('cache-control', 'no-store');
+    return c.json({
+      since: pulseSince, counters: { ...pulse }, active_mandates: active, tree_size: tlog.size,
+      recent: logEvents.slice(-8).reverse().map(({ type, ts }) => ({ type, ts })),
+    } satisfies C.PulseSnapshot);
   });
   app.get('/api/status/log', async (c) => c.json({ ...(await treeHead()), events: logEvents.slice(-50).reverse() }));
   // Proofs anyone can check against a signed tree head: that an entry is in the log (inclusion), and that today's
@@ -1236,6 +1257,7 @@ export async function createApp(opts: AppOptions) {
     inbox: inbox.live().map(([k, v]) => [k, v, inbox.expiresAt(k)]),
     offers: offers.live().filter(([, o]) => !o.used).map(([k, v]) => [k, v, offers.expiresAt(k)]),
     qrFails: qrFails.live().map(([k, v]) => [k, v, qrFails.expiresAt(k)]),
+    pulse: { since: pulseSince, counters: pulse },
   });
   let saving: Promise<void> | null = null, dirty = false;
   async function flush() {
@@ -1273,6 +1295,11 @@ export async function createApp(opts: AppOptions) {
       restore(inbox, j.inbox);
       restore(offers, j.offers);
       restore(qrFails, j.qrFails);
+      // Older state files have no pulse: counting starts now. Only known, non-negative integer counters are taken.
+      if (j.pulse && typeof j.pulse === 'object') {
+        for (const k of C.PULSE_COUNTERS) { const v = j.pulse.counters?.[k]; if (Number.isSafeInteger(v) && v >= 0) pulse[k] = v; }
+        if (typeof j.pulse.since === 'string' && !Number.isNaN(Date.parse(j.pulse.since))) pulseSince = j.pulse.since;
+      }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not read ${stateFile}: ${(e as Error).message}`);
     }

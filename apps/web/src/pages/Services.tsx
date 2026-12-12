@@ -289,7 +289,7 @@ export function ServicesPage() {
             {plan.missingCredentials.includes(C.VCT.AADHAAR) && <div className="mt-4 rounded-xl border-2 border-haldi p-3" data-testid="service-missing-aadhaar">
               <h3 className="font-semibold">{t(`${PROFILES[profile].name}’s Aadhaar card is not in this wallet yet`, `${PROFILES[profile].hi} का आधार कार्ड अभी इस वॉलेट में नहीं है`)}</h3>
               <p className="mt-1 text-sm">{t('Every service here starts from the Aadhaar card. Download it in the wallet (face check, simulated in this demo), then come back to this plan.', 'यहाँ हर सेवा आधार कार्ड से शुरू होती है। वॉलेट में इसे डाउनलोड करें (चेहरा जाँच, इस डेमो में सिम्युलेटेड), फिर इस योजना पर लौटें।')}</p>
-              <Link className="btn-primary mt-2 block w-full text-center" to={`/wallet/${profile}?return=${encodeURIComponent(`/services?profile=${profile}&service=${selectedId}`)}`}>{t('Get the Aadhaar card in the wallet', 'वॉलेट में आधार कार्ड लें')}</Link>
+              <Link className="btn-primary mt-2 flex w-full text-center" to={`/wallet/${profile}?return=${encodeURIComponent(`/services?profile=${profile}&service=${selectedId}`)}`}>{t('Get the Aadhaar card in the wallet', 'वॉलेट में आधार कार्ड लें')}</Link>
             </div>}
             {plan.nextSteps.length > 0 && !plan.missingCredentials.includes(C.VCT.AADHAAR) && <div className="mt-4" data-testid="service-next-steps">
               <h3 className="font-semibold">{t('Get the missing card first', 'पहले आवश्यक कार्ड लें')}</h3>

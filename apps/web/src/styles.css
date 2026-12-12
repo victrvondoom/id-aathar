@@ -18,28 +18,122 @@
   --color-line: #d9d6e3;
   --font-sans: 'Anek Latin Variable', 'Anek Devanagari Variable', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-html { font-size: 17px; }
-body { @apply bg-[#f7f6fa] text-ink font-sans antialiased; }
+html { font-size: 17px; scroll-behavior: smooth; }
+body { @apply text-ink font-sans antialiased; background: #f6f4fb; }
 :lang(hi), .hi { font-family: 'Anek Devanagari Variable', 'Anek Latin Variable', sans-serif; }
-button, a, input, select, textarea { @apply min-h-12; }
-:focus-visible { outline: 3px solid var(--color-violet); outline-offset: 2px; }
+/* Large touch targets by default (elderly-first), in the base layer so compact controls can opt out. */
+@layer base { button, a, input, select, textarea { @apply min-h-12; } }
+:focus-visible { outline: 3px solid var(--color-violet); outline-offset: 2px; border-radius: 10px; }
+::selection { background: rgb(74 42 140 / 0.18); }
 
-@utility btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-5 font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed; }
-@utility btn-primary { @apply btn bg-violet text-white hover:bg-[#3b2073]; }
-@utility btn-ghost { @apply btn border border-line bg-white text-ink hover:bg-violet-soft; }
-@utility btn-danger { @apply btn bg-sindoor text-white hover:bg-[#9e1d23]; }
-.card { @apply rounded-2xl border border-line bg-white p-5; }
-.chip { @apply inline-flex items-center gap-1 rounded-full px-3 py-1 text-sm font-medium; }
+/* ------------------------------------------------------------------ ambient backdrop
+   A soft pastel mesh with a faint halftone grain, fixed behind every page. Pure CSS: no image requests. */
+.ambient { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background: #f6f4fb; }
+.ambient > i { position: absolute; border-radius: 9999px; filter: blur(70px); opacity: 0.55; will-change: transform; }
+.ambient > i:nth-child(1) { width: 46vmax; height: 46vmax; left: -12vmax; top: -16vmax; background: #cdbdf3; }
+.ambient > i:nth-child(2) { width: 38vmax; height: 38vmax; right: -10vmax; top: -6vmax; background: #bfe8e1; }
+.ambient > i:nth-child(3) { width: 34vmax; height: 34vmax; left: 30vw; bottom: -18vmax; background: #fde2b8; }
+.ambient > i:nth-child(4) { width: 24vmax; height: 24vmax; right: 8vw; bottom: 8vh; background: #f8c9d4; opacity: 0.35; }
+.ambient::after {
+  content: ''; position: absolute; inset: 0; opacity: 0.35;
+  background-image: radial-gradient(rgb(30 27 46 / 0.07) 1px, transparent 1.2px);
+  background-size: 6px 6px;
+}
+
+/* Component classes live in the components layer so utilities (border-sindoor, bg-teal-soft, p-0 …) can override them.
+   Unlayered, they silently beat every utility class placed next to them. */
+@layer components {
+/* ------------------------------------------------------------------ surfaces */
+.glass {
+  background: rgb(255 255 255 / 0.72);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  border: 1px solid rgb(255 255 255 / 0.7);
+  box-shadow: 0 1px 0 rgb(255 255 255 / 0.8) inset, 0 1px 2px rgb(30 27 46 / 0.04), 0 12px 32px -12px rgb(74 42 140 / 0.18);
+}
+.card {
+  @apply rounded-3xl border p-5;
+  background: rgb(255 255 255 / 0.78);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+  border-color: rgb(217 214 227 / 0.75);
+  box-shadow: 0 1px 0 rgb(255 255 255 / 0.9) inset, 0 1px 2px rgb(30 27 46 / 0.04), 0 10px 30px -14px rgb(74 42 140 / 0.16);
+  transition: transform 280ms var(--ease-out-soft), box-shadow 280ms var(--ease-out-soft), border-color 200ms ease, background-color 200ms ease;
+}
+a.card:hover, .card.lift:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 1px 0 rgb(255 255 255 / 0.9) inset, 0 2px 4px rgb(30 27 46 / 0.05), 0 22px 44px -18px rgb(74 42 140 / 0.32);
+}
+.chip { @apply inline-flex items-center gap-1 rounded-full px-3 py-1 text-sm font-medium; transition: background-color 200ms ease, color 200ms ease; }
 .label { @apply text-sm font-medium uppercase tracking-wide text-[#6b6780]; }
 
-/* The one bold element: the mandate as stamp paper with a seal. */
+}
+
+/* ------------------------------------------------------------------ buttons */
+@utility btn {
+  @apply inline-flex items-center justify-center gap-2 rounded-2xl px-5 font-semibold disabled:opacity-50 disabled:cursor-not-allowed;
+  transition: transform 180ms var(--ease-out-soft), box-shadow 220ms var(--ease-out-soft), background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+  &:not(:disabled):hover { transform: translateY(-1px); }
+  &:not(:disabled):active { transform: translateY(0) scale(0.97); transition-duration: 80ms; }
+}
+@utility btn-primary {
+  @apply btn text-white;
+  background: linear-gradient(135deg, #5b35ad 0%, #4a2a8c 55%, #3a1f73 100%);
+  box-shadow: 0 1px 0 rgb(255 255 255 / 0.25) inset, 0 8px 20px -8px rgb(74 42 140 / 0.65);
+  &:not(:disabled):hover { box-shadow: 0 1px 0 rgb(255 255 255 / 0.25) inset, 0 14px 28px -10px rgb(74 42 140 / 0.75); }
+}
+@utility btn-ghost {
+  @apply btn border text-ink;
+  background: rgb(255 255 255 / 0.8);
+  border-color: rgb(217 214 227 / 0.9);
+  box-shadow: 0 1px 2px rgb(30 27 46 / 0.04);
+  &:not(:disabled):hover { background: #fff; border-color: rgb(74 42 140 / 0.35); box-shadow: 0 10px 22px -14px rgb(74 42 140 / 0.45); }
+}
+@utility btn-danger {
+  @apply btn text-white;
+  background: linear-gradient(135deg, #d93b42 0%, #c0262d 60%, #9e1d23 100%);
+  box-shadow: 0 1px 0 rgb(255 255 255 / 0.2) inset, 0 8px 20px -8px rgb(192 38 45 / 0.6);
+}
+
+@layer components {
+/* ------------------------------------------------------------------ navigation */
+.nav-pill { @apply relative inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 text-sm font-semibold text-[#4b4760]; transition: background-color 180ms ease, color 180ms ease; }
+.nav-pill:hover { @apply bg-white/80 text-ink; }
+.nav-pill[aria-current='page'] { @apply bg-white text-violet; box-shadow: 0 6px 16px -10px rgb(74 42 140 / 0.6); }
+.nav-scroll { scrollbar-width: none; }
+.nav-scroll::-webkit-scrollbar { display: none; }
+
+.gradient-text {
+  background: linear-gradient(100deg, #1e1b2e 0%, #4a2a8c 45%, #0b7a6e 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+
+/* ------------------------------------------------------------------ phone frame (hero) */
+.phone {
+  @apply relative mx-auto w-full max-w-[340px] rounded-[2.6rem] p-2.5;
+  background: linear-gradient(160deg, #2b2840, #14121f);
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08) inset, 0 40px 80px -30px rgb(30 27 46 / 0.55), 0 18px 36px -18px rgb(74 42 140 / 0.45);
+}
+.phone-screen { @apply relative overflow-hidden rounded-[2.1rem] bg-[#f8f7fc]; }
+.phone-notch { @apply absolute left-1/2 top-2 z-10 h-6 w-24 -translate-x-1/2 rounded-full bg-[#14121f]; }
+
+/* ------------------------------------------------------------------ journey rail (delivery-tracker style) */
+.rail { @apply relative grid gap-2; }
+.rail-track { @apply absolute h-1 rounded-full bg-[#e6e2f0]; }
+.rail-fill { @apply absolute h-1 rounded-full; background: linear-gradient(90deg, #4a2a8c, #0b7a6e); transition: width 900ms var(--ease-out-soft); }
+.rail-node { @apply relative z-10 grid size-9 place-items-center rounded-full border-2 bg-white text-sm font-bold; transition: background-color 400ms ease, border-color 400ms ease, color 400ms ease, transform 400ms var(--ease-spring); }
+
+/* ------------------------------------------------------------------ the one bold element: the mandate as stamp paper */
 .stamp-paper {
-  @apply relative overflow-hidden rounded-2xl border-2 border-[#b9c8b4] p-5;
+  @apply relative overflow-hidden rounded-3xl border-2 border-[#b9c8b4] p-5;
   background:
     repeating-linear-gradient(135deg, transparent 0 14px, rgb(74 42 140 / 0.035) 14px 15px),
     linear-gradient(180deg, #f3f7f1, #e7efe4);
+  box-shadow: 0 14px 34px -18px rgb(11 122 110 / 0.35);
 }
 .stamp-paper::before {
   content: '';
@@ -52,7 +146,81 @@ button, a, input, select, textarea { @apply min-h-12; }
   border-color: currentColor;
   transform: rotate(-12deg);
 }
+
+/* Credential cards read as physical cards: a soft sheen sweeps across once when they appear. */
+.vc-card { position: relative; isolation: isolate; }
+.vc-card::after {
+  content: ''; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background: linear-gradient(115deg, transparent 30%, rgb(255 255 255 / 0.55) 48%, transparent 62%);
+  transform: translateX(-120%);
+}
+
+/* Dialog surfaces */
+.sheet { @apply rounded-t-3xl sm:rounded-3xl; box-shadow: 0 30px 80px -20px rgb(30 27 46 / 0.45); }
+
+}
+
+/* ------------------------------------------------------------------ motion
+   Every animation is opt-in to motion and finishes in under a second. Content is never hidden without motion. */
 @media (prefers-reduced-motion: no-preference) {
   .stamp-in { animation: stamp 420ms cubic-bezier(.2,.9,.3,1.3) both; }
   @keyframes stamp { from { transform: scale(1.6) rotate(-30deg); opacity: 0; } to { transform: scale(1) rotate(-12deg); opacity: 1; } }
+
+  /* Page content rises out of a soft blur, staggered by position. */
+  .page-enter > * { animation: rise 620ms var(--ease-out-soft) both; }
+  .page-enter > *:nth-child(2) { animation-delay: 60ms; }
+  .page-enter > *:nth-child(3) { animation-delay: 120ms; }
+  .page-enter > *:nth-child(4) { animation-delay: 180ms; }
+  .page-enter > *:nth-child(5) { animation-delay: 240ms; }
+  .page-enter > *:nth-child(n + 6) { animation-delay: 300ms; }
+  .rise { animation: rise 620ms var(--ease-out-soft) both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px); filter: blur(6px); } to { opacity: 1; transform: none; filter: blur(0); } }
+
+  /* Headline words arrive one by one. */
+  .word { display: inline-block; animation: word 700ms var(--ease-out-soft) both; animation-delay: calc(var(--i, 0) * 70ms); }
+  @keyframes word { from { opacity: 0; transform: translateY(0.45em); filter: blur(8px); } to { opacity: 1; transform: none; filter: blur(0); } }
+
+  .ambient > i:nth-child(1) { animation: drift1 26s ease-in-out infinite alternate; }
+  .ambient > i:nth-child(2) { animation: drift2 32s ease-in-out infinite alternate; }
+  .ambient > i:nth-child(3) { animation: drift3 28s ease-in-out infinite alternate; }
+  .ambient > i:nth-child(4) { animation: drift1 36s ease-in-out infinite alternate-reverse; }
+  @keyframes drift1 { to { transform: translate(8vw, 6vh) scale(1.08); } }
+  @keyframes drift2 { to { transform: translate(-6vw, 10vh) scale(0.94); } }
+  @keyframes drift3 { to { transform: translate(-10vw, -8vh) scale(1.1); } }
+
+  .float { animation: float 6s ease-in-out infinite; animation-delay: var(--d, 0s); }
+  @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+  .pop { animation: pop 520ms var(--ease-spring) both; animation-delay: var(--d, 0s); }
+  @keyframes pop { from { opacity: 0; transform: scale(0.7) translateY(10px); } to { opacity: 1; transform: none; } }
+
+  .feed-in { animation: feed 480ms var(--ease-out-soft) both; }
+  @keyframes feed { from { opacity: 0; transform: translateY(-10px) scale(0.98); } to { opacity: 1; transform: none; } }
+
+  .pulse-dot { position: relative; }
+  .pulse-dot::after { content: ''; position: absolute; inset: -4px; border-radius: 9999px; border: 2px solid currentColor; animation: ring 1.8s var(--ease-out-soft) infinite; }
+  @keyframes ring { from { opacity: 0.7; transform: scale(0.6); } to { opacity: 0; transform: scale(1.6); } }
+
+  .rail-node[data-current='true'] { transform: scale(1.12); }
+  .vc-card::after { animation: sheen 1.4s var(--ease-out-soft) 300ms 1 both; }
+  @keyframes sheen { to { transform: translateX(120%); } }
+
+  .sheet-in { animation: sheet 420ms var(--ease-out-soft) both; }
+  @keyframes sheet { from { opacity: 0; transform: translateY(28px) scale(0.98); } to { opacity: 1; transform: none; } }
+  .fade-in { animation: fade 260ms ease both; }
+  @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+
+  .shimmer { background: linear-gradient(90deg, #ece9f4 0%, #f8f7fc 50%, #ece9f4 100%); background-size: 200% 100%; animation: shimmer 1.3s linear infinite; }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .shimmer { background: #ece9f4; }
+}
+
+/* Viewports taller than any real screen of their width (full-page captures, which grow the viewport to the page):
+   a sticky header and a viewport-sized backdrop would be drawn mid-page, so the header scrolls with the page and the
+   backdrop tints the top only. Desktop widths taller than wide, or phone widths taller than any phone. */
+@media (min-height: 1800px), (min-width: 1000px) and (max-aspect-ratio: 1/1), (max-width: 999px) and (min-height: 1100px) {
+  header.sticky { position: relative; }
+  .ambient { position: absolute; height: 1100px; }
 }

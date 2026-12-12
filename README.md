@@ -134,7 +134,7 @@ Open http://localhost:8787. For development, `npm run dev` (Vite on :5173, proxi
 
 | Page | What it is |
 |---|---|
-| `/` | Landing page and story |
+| `/` | Landing page and story, with a live trust pulse read from `GET /api/pulse`: whole-system counts (cards issued, shares verified and refused, letters granted, used and revoked, recoveries) and the latest transparency-log event types. It returns no jti, DID, name or claim. The counters persist in the state file. |
 | `/wallet/kamla`, `/wallet/ravi`, `/wallet/meena` | Resident wallets (each browser profile keeps its own non-extractable keys) |
 | `/ovse` | Hospital desk: verifier sessions, chain of trust, transparency log; also shows the QR in the Aadhaar App's format |
 | `/agent` | Sahayak AI agent console |
